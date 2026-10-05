@@ -1,0 +1,15 @@
+{
+  "name": "syncspeaker",
+  "private": true,
+  "workspaces": [
+    "apps/*"
+  ],
+  "scripts": {
+    "dev": "npm run dev --workspace=syncspeaker-desktop",
+    "build": "npm run build --workspace=syncspeaker-desktop",
+    "tauri": "tauri"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2.12.1"
+  }
+}
