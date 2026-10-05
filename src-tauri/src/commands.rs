@@ -124,27 +124,38 @@ pub async fn start_host(file_path: String) -> Result<String, String> {
     // Feed audio to local jitter buffer and broadcast to clients
     let packets_clone = packets.clone();
     tokio::spawn(async move {
-        for packet in packets_clone {
-            // Push to local jitter buffer
-            {
-                let mut jb = jitter.lock().unwrap();
-                jb.push(packet.clone());
-            }
+        let mut loop_count = 0;
+        loop {
+            tracing::info!("Starting stream loop {}", loop_count);
+            for packet in &packets_clone {
+                // Adjust timestamp for the current loop iteration
+                // Each loop adds 5000ms (5 seconds) to the timestamp
+                let mut p = packet.clone();
+                p.timestamp += loop_count * 5_000_000_000;
+                
+                // Push to local jitter buffer
+                {
+                    let mut jb = jitter.lock().unwrap();
+                    jb.push(p.clone());
+                }
 
-            // Broadcast to network clients
-            // Let's just hold the lock briefly to broadcast.
-            if let Some(m) = ACTIVE_SERVER.get() {
-                if let Some(server) = m.lock().unwrap().as_ref() {
-                    if let Err(e) = server.broadcast_audio(&packet) {
-                        tracing::warn!("Broadcast error: {}", e);
+                // Broadcast to network clients
+                if let Some(m) = ACTIVE_SERVER.get() {
+                    if let Some(server) = m.lock().unwrap().as_ref() {
+                        if let Err(e) = server.broadcast_audio(&p) {
+                            tracing::warn!("Broadcast error: {}", e);
+                        }
                     }
                 }
-            }
 
-            // Pace the streaming ahead of playback time
-            tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+                // Pace the streaming ahead of playback time
+                tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+            }
+            loop_count += 1;
+            // The audio is 5 seconds long, and we stream it in ~3.75s (250 packets * 15ms).
+            // Sleep the remaining time so the next loop starts exactly on time.
+            tokio::time::sleep(std::time::Duration::from_millis(1250)).await;
         }
-        tracing::info!("Finished streaming all packets");
     });
 
     Ok(format!(
