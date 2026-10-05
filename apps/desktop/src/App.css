@@ -281,6 +281,35 @@ button.mode-card {
   color: var(--success);
 }
 
+/* ── Connection Info ───────────────── */
+.connection-info {
+  background: var(--bg-secondary);
+  border: 1px solid var(--accent);
+  border-radius: var(--radius-lg);
+  padding: 16px 20px;
+  margin-bottom: 20px;
+}
+
+.connection-info h3 {
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 1px;
+  color: var(--text-muted);
+  margin-bottom: 12px;
+}
+
+.connection-code {
+  font-family: var(--font-mono);
+  font-size: 13px;
+  color: var(--text-primary);
+  background: var(--bg-primary);
+  padding: 12px;
+  border-radius: var(--radius);
+  white-space: pre-wrap;
+  word-break: break-all;
+  border: 1px dashed var(--border);
+}
+
 /* ── Diagnostics ───────────────────── */
 .diagnostics {
   margin-bottom: 24px;

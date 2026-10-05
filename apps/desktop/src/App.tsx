@@ -188,7 +188,7 @@ function App() {
                 <div className="client-connect">
                   <input
                     type="text"
-                    placeholder="Host IP (e.g. 192.168.1.42)"
+                    placeholder="Join Code or Host IP (e.g. 12345)"
                     value={hostAddress}
                     onChange={(e) => setHostAddress(e.target.value)}
                     onKeyDown={(e) => e.key === "Enter" && handleConnect()}
@@ -220,6 +220,11 @@ function App() {
                 <span className="status-label">Connected Speakers</span>
                 <span className="status-value">{status?.connected_clients ?? 0}</span>
               </div>
+            </div>
+
+            <div className="connection-info">
+              <h3>Connection Info</h3>
+              <pre className="connection-code">{statusMessage.replace("Host started!\n", "").replace(/Streaming.*\)/s, "").trim()}</pre>
             </div>
 
             <div className="diagnostics">

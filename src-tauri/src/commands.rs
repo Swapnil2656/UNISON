@@ -9,6 +9,7 @@ static STOP_CLIENT_TX: OnceLock<Mutex<Option<std::sync::mpsc::Sender<()>>>> = On
 static GLOBAL_SYNC: OnceLock<std::sync::Arc<tokio::sync::RwLock<syncspeaker_sync::ClockSync>>> = OnceLock::new();
 static GLOBAL_JITTER: OnceLock<std::sync::Arc<std::sync::Mutex<syncspeaker_audio::JitterBuffer>>> = OnceLock::new();
 static ACTIVE_SERVER: OnceLock<Mutex<Option<syncspeaker_network::StreamServer>>> = OnceLock::new();
+static TUNNEL_PROCESS: OnceLock<Mutex<Option<std::process::Child>>> = OnceLock::new();
 
 /// Application info returned to the frontend
 #[derive(Debug, Serialize, Deserialize)]
@@ -152,26 +153,82 @@ pub async fn start_host(file_path: String) -> Result<String, String> {
     // Get local IPs
     let mut ips = Vec::new();
     if let Ok(interfaces) = local_ip_address::list_afinet_netifas() {
-        for (name, ip) in interfaces {
+        for (_name, ip) in interfaces {
             if ip.is_loopback() { continue; }
             if ip.is_ipv4() {
                 ips.push(format!("IPv4: {}", ip));
             } else if ip.is_ipv6() {
-                // For link-local IPv6, we might need the scope id, but this is a good start
                 ips.push(format!("IPv6: [{}]", ip));
             }
         }
     }
+    let ips_str = if ips.is_empty() { "Unknown IP".to_string() } else { ips.join(", ") };
+
+    // Try to spawn bore for a public join code
+    let mut join_code = None;
     
-    let ips_str = if ips.is_empty() {
-        "Unknown IP".to_string()
+    // bore prints using tracing, capture both stdout and stderr
+    if let Ok(mut child) = std::process::Command::new(format!("{}/.cargo/bin/bore", std::env::var("HOME").unwrap_or_default()))
+        .args(["local", &syncspeaker_network::DEFAULT_PORT.to_string(), "--to", "bore.pub"])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+    {
+        let (tx, rx) = std::sync::mpsc::channel();
+        
+        let tx1 = tx.clone();
+        if let Some(stdout) = child.stdout.take() {
+            std::thread::spawn(move || {
+                use std::io::BufRead;
+                let reader = std::io::BufReader::new(stdout);
+                for line in reader.lines().flatten() {
+                    if let Some(idx) = line.find("listening at bore.pub:") {
+                        let port_str = &line[idx + 22..];
+                        let port: String = port_str.chars().filter(|c| c.is_ascii_digit()).collect();
+                        let _ = tx1.send(port);
+                        break;
+                    }
+                }
+            });
+        }
+        
+        let tx2 = tx.clone();
+        if let Some(stderr) = child.stderr.take() {
+            std::thread::spawn(move || {
+                use std::io::BufRead;
+                let reader = std::io::BufReader::new(stderr);
+                for line in reader.lines().flatten() {
+                    if let Some(idx) = line.find("listening at bore.pub:") {
+                        let port_str = &line[idx + 22..];
+                        let port: String = port_str.chars().filter(|c| c.is_ascii_digit()).collect();
+                        let _ = tx2.send(port);
+                        break;
+                    }
+                }
+            });
+        }
+
+        if let Ok(port) = rx.recv_timeout(std::time::Duration::from_secs(5)) {
+            join_code = Some(port);
+        }
+        
+        // Save the process so we can kill it later
+        if let Some(m) = TUNNEL_PROCESS.get() {
+            *m.lock().unwrap() = Some(child);
+        } else {
+            let _ = TUNNEL_PROCESS.set(Mutex::new(Some(child)));
+        }
+    }
+
+    let relay_msg = if let Some(code) = join_code {
+        format!("Public Join Code: {}\n\nLocal IPs:\n{}", code, ips_str)
     } else {
-        ips.join(", ")
+        format!("Local IPs:\n{}", ips_str)
     };
 
     Ok(format!(
-        "Host started! Try connecting to:\n{}\n\nStreaming {:.1}s of audio ({} packets)",
-        ips_str,
+        "Host started!\n{}\n\nStreaming {:.1}s of audio ({} packets)",
+        relay_msg,
         audio.duration_secs(),
         packets.len()
     ))
@@ -189,21 +246,37 @@ pub fn stop_host() -> Result<String, String> {
     if let Some(m) = ACTIVE_SERVER.get() {
         m.lock().unwrap().take();
     }
+    if let Some(m) = TUNNEL_PROCESS.get() {
+        if let Some(mut child) = m.lock().unwrap().take() {
+            let _ = child.kill();
+        }
+    }
     Ok("Host stopped".to_string())
 }
 
 /// Connect to a host as a client
 #[tauri::command]
 pub async fn connect_client(host: String, port: Option<u16>) -> Result<String, String> {
-    let port = port.unwrap_or(syncspeaker_network::DEFAULT_PORT);
-    tracing::info!("Connecting to host {}:{}", host, port);
+    let host = host.trim().to_string();
+    
+    // Auto-detect if user just typed the 5-digit bore.pub join code
+    let (actual_host, actual_port) = if host.chars().all(|c| c.is_ascii_digit()) && !host.is_empty() {
+        ("bore.pub".to_string(), host.parse::<u16>().unwrap_or(syncspeaker_network::DEFAULT_PORT))
+    } else if host.contains(':') {
+        let parts: Vec<&str> = host.split(':').collect();
+        let p = parts[1].parse::<u16>().unwrap_or(syncspeaker_network::DEFAULT_PORT);
+        (parts[0].to_string(), p)
+    } else {
+        (host.clone(), port.unwrap_or(syncspeaker_network::DEFAULT_PORT))
+    };
+    tracing::info!("Connecting to host {}:{}", actual_host, actual_port);
 
     let hostname = gethostname::gethostname();
     let device_name = hostname.to_string_lossy().to_string();
 
     let mut client = syncspeaker_network::StreamClient::new(device_name);
     let (mut rx, tx) = client
-        .connect(&host, port)
+        .connect(&actual_host, actual_port)
         .await
         .map_err(|e| format!("Connection failed: {}", e))?;
 
@@ -343,7 +416,7 @@ pub async fn connect_client(host: String, port: Option<u16>) -> Result<String, S
         }
     });
 
-    Ok(format!("Connected to {}:{}", host, port))
+    Ok(format!("Connected to {}:{}", actual_host, actual_port))
 }
 
 /// Disconnect from host
