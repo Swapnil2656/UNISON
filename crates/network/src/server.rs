@@ -64,7 +64,7 @@ impl StreamServer {
     /// Start the TCP server. This spawns a background task.
     /// Returns the local address the server is bound to.
     pub async fn start(&self) -> Result<std::net::SocketAddr> {
-        let listener = TcpListener::bind(format!("0.0.0.0:{}", self.port))
+        let listener = TcpListener::bind(format!("[::]:{}", self.port))
             .await
             .with_context(|| format!("Failed to bind to port {}", self.port))?;
 

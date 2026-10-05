@@ -149,9 +149,29 @@ pub async fn start_host(file_path: String) -> Result<String, String> {
         tracing::info!("Finished streaming all packets");
     });
 
+    // Get local IPs
+    let mut ips = Vec::new();
+    if let Ok(interfaces) = local_ip_address::list_afinet_netifas() {
+        for (name, ip) in interfaces {
+            if ip.is_loopback() { continue; }
+            if ip.is_ipv4() {
+                ips.push(format!("IPv4: {}", ip));
+            } else if ip.is_ipv6() {
+                // For link-local IPv6, we might need the scope id, but this is a good start
+                ips.push(format!("IPv6: [{}]", ip));
+            }
+        }
+    }
+    
+    let ips_str = if ips.is_empty() {
+        "Unknown IP".to_string()
+    } else {
+        ips.join(", ")
+    };
+
     Ok(format!(
-        "Host started on {}. Streaming {:.1}s of audio ({} packets)",
-        addr,
+        "Host started! Try connecting to:\n{}\n\nStreaming {:.1}s of audio ({} packets)",
+        ips_str,
         audio.duration_secs(),
         packets.len()
     ))
