@@ -1,0 +1,132 @@
+@import "@fontsource/syne/700.css";
+@import "@fontsource/syne/800.css";
+@import "@fontsource/space-grotesk/400.css";
+@import "@fontsource/space-grotesk/500.css";
+@import "@fontsource/space-grotesk/700.css";
+@import "@fontsource/jetbrains-mono/500.css";
+@import "@fontsource/jetbrains-mono/600.css";
+@import "@fontsource/jetbrains-mono/700.css";
+
+@import "tailwindcss";
+
+@layer base {
+  :root {
+    --color-surface-container: #eeeee9;
+    --color-surface: #fafaf5;
+    --color-inverse-on-surface: #f1f1ec;
+    --color-on-secondary-container: #656464;
+    --color-primary: #596400;
+    --color-secondary-fixed-dim: #c9c6c5;
+    --color-secondary-container: #e5e2e1;
+    --color-outline: #777962;
+    --color-on-error-container: #93000a;
+    --color-on-surface: #1a1c19;
+    --color-outline-variant: #c7c8ae;
+    --color-background: #fafaf5;
+    --color-surface-container-high: #e8e8e3;
+    --color-on-tertiary-fixed: #00210e;
+    --color-primary-fixed-dim: #bcd215;
+    --color-tertiary-fixed: #75fca7;
+    --color-surface-container-lowest: #ffffff;
+    --color-on-primary: #ffffff;
+    --color-inverse-surface: #2f312e;
+    --color-surface-tint: #596400;
+    --color-on-background: #1a1c19;
+    --color-primary-fixed: #d8ee3a;
+    --color-on-primary-fixed: #191e00;
+    --color-secondary: #5f5e5e;
+    --color-error: #ba1a1a;
+    --color-on-error: #ffffff;
+    --color-inverse-primary: #bcd215;
+    --color-secondary-fixed: #e5e2e1;
+    --color-on-primary-container: #687500;
+    --color-on-tertiary-fixed-variant: #00522b;
+    --color-surface-bright: #fafaf5;
+    --color-tertiary: #006d3b;
+    --color-on-surface-variant: #464834;
+    --color-surface-variant: #e3e3de;
+    --color-on-tertiary-container: #007f46;
+    --color-on-primary-fixed-variant: #424b00;
+    --color-on-secondary-fixed-variant: #474646;
+    --color-surface-dim: #dadad5;
+    --color-on-tertiary: #ffffff;
+    --color-surface-container-low: #f4f4ef;
+    --color-tertiary-fixed-dim: #57df8d;
+    --color-on-secondary-fixed: #1c1b1b;
+    --color-surface-container-highest: #e3e3de;
+    --color-on-secondary: #ffffff;
+    --color-error-container: #ffdad6;
+    --color-primary-container: #e8ff4a;
+    --color-tertiary-container: #ccffd6;
+  }
+
+  html, body {
+    margin: 0;
+    padding: 0;
+    height: 100%;
+    width: 100%;
+    overflow: hidden;
+    background-color: #2f312e;
+    color: #1a1c19;
+    user-select: none;
+    font-family: "Space Grotesk", sans-serif;
+  }
+
+  /* Allow text selection only on IPs and telemetry */
+  .selectable {
+    user-select: text;
+  }
+
+  ::-webkit-scrollbar {
+    display: none;
+  }
+}
+
+@keyframes neo-pulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.25; }
+}
+
+@keyframes marquee-scroll {
+  0% { transform: translateX(0%); }
+  100% { transform: translateX(-50%); }
+}
+
+.animate-neo-pulse {
+  animation: neo-pulse 1.2s cubic-bezier(0, 0, 0.2, 1) infinite;
+}
+
+.animate-marquee {
+  display: flex;
+  width: max-content;
+  animation: marquee-scroll 24s linear infinite;
+}
+
+/* Custom Grid Columns */
+.grid-cols-24 {
+  grid-template-columns: repeat(24, minmax(0, 1fr));
+}
+
+.grid-cols-21 {
+  grid-template-columns: repeat(21, minmax(0, 1fr));
+}
+
+.grid-cols-20 {
+  grid-template-columns: repeat(20, minmax(0, 1fr));
+}
+
+.grid-cols-16 {
+  grid-template-columns: repeat(16, minmax(0, 1fr));
+}
+
+/* Typography Utility Classes */
+.font-headline-xl { font-family: "Syne", sans-serif; font-weight: 800; }
+.font-headline-lg { font-family: "Syne", sans-serif; font-weight: 800; }
+.font-headline-md { font-family: "Syne", sans-serif; font-weight: 800; }
+.font-headline-sm { font-family: "Syne", sans-serif; font-weight: 700; }
+.font-body-lg { font-family: "Space Grotesk", sans-serif; font-weight: 500; }
+.font-body-md { font-family: "Space Grotesk", sans-serif; font-weight: 400; }
+.font-body-sm { font-family: "Space Grotesk", sans-serif; font-weight: 400; }
+.font-label-lg { font-family: "JetBrains Mono", monospace; font-weight: 700; }
+.font-label-md { font-family: "JetBrains Mono", monospace; font-weight: 600; }
+.font-label-sm { font-family: "JetBrains Mono", monospace; font-weight: 500; }

@@ -3,7 +3,7 @@
 //! Splits decoded PCM audio into fixed-size timestamped chunks
 //! suitable for network streaming.
 
-use syncspeaker_protocol::{AudioPacket, FRAMES_PER_CHUNK, SAMPLES_PER_CHUNK};
+use syncspeaker_protocol::{AudioPacket, FRAMES_PER_CHUNK};
 use crate::DecodedAudio;
 
 /// Split decoded audio into timestamped chunks

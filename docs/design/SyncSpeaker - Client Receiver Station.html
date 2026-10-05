@@ -1,0 +1,425 @@
+<!DOCTYPE html>
+
+<html lang="en"><head><meta charset="utf-8"/><meta content="width=device-width, initial-scale=1.0" name="viewport"/><meta content="web_dashboard" name="shell-type"/><link href="https://fonts.googleapis.com" rel="preconnect"/><link crossorigin="" href="https://fonts.gstatic.com" rel="preconnect"/><link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@500;600;700&family=Space+Grotesk:wght@400;500;700&family=Syne:wght@700;800&family=Material+Symbols+Outlined:opsz,wght,FILL,GRAD@20..48,100..700,0..1,-50..200&display=block" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@100..900&family=Space+Grotesk:wght@100..900&family=Syne:wght@100..900&display=swap" rel="stylesheet"/><style>@layer base{html,body{margin:0;padding:0;}body{overscroll-behavior:none;}main>:first-child{margin-top:0!important;}main>:last-child{margin-bottom:0!important;}}::-webkit-scrollbar{display:none;}@keyframes neo-pulse{0%,100%{opacity:1;}50%{opacity:0.25;}}@keyframes marquee-scroll{0%{transform:translateX(0%);}100%{transform:translateX(-50%);}}.animate-neo-pulse{animation:neo-pulse 1.2s cubic-bezier(0,0,0.2,1) infinite;}.animate-marquee{display:flex;width:max-content;animation:marquee-scroll 24s linear infinite;}</style><script src="https://cdn.tailwindcss.com"></script><script id="tailwind-config">tailwind.config = { darkMode: "class", theme: { extend: { "colors": { "surface-container": "#eeeee9", "surface": "#fafaf5", "inverse-on-surface": "#f1f1ec", "on-secondary-container": "#656464", "primary": "#596400", "secondary-fixed-dim": "#c9c6c5", "secondary-container": "#e5e2e1", "outline": "#777962", "on-error-container": "#93000a", "on-surface": "#1a1c19", "outline-variant": "#c7c8ae", "background": "#fafaf5", "surface-container-high": "#e8e8e3", "on-tertiary-fixed": "#00210e", "primary-fixed-dim": "#bcd215", "tertiary-fixed": "#75fca7", "surface-container-lowest": "#ffffff", "on-primary": "#ffffff", "inverse-surface": "#2f312e", "surface-tint": "#596400", "on-background": "#1a1c19", "primary-fixed": "#d8ee3a", "on-primary-fixed": "#191e00", "secondary": "#5f5e5e", "error": "#ba1a1a", "on-error": "#ffffff", "inverse-primary": "#bcd215", "secondary-fixed": "#e5e2e1", "on-primary-container": "#687500", "on-tertiary-fixed-variant": "#00522b", "surface-bright": "#fafaf5", "tertiary": "#006d3b", "on-surface-variant": "#464834", "surface-variant": "#e3e3de", "on-tertiary-container": "#007f46", "on-primary-fixed-variant": "#424b00", "on-secondary-fixed-variant": "#474646", "surface-dim": "#dadad5", "on-tertiary": "#ffffff", "surface-container-low": "#f4f4ef", "tertiary-fixed-dim": "#57df8d", "on-secondary-fixed": "#1c1b1b", "surface-container-highest": "#e3e3de", "on-secondary": "#ffffff", "error-container": "#ffdad6", "primary-container": "#e8ff4a", "tertiary-container": "#ccffd6" }, "borderRadius": { "DEFAULT": "0.25rem", "lg": "0.5rem", "xl": "0.75rem", "full": "9999px" }, "spacing": { "space-sm": "0.5rem", "space-xs": "0.25rem", "margin": "1rem", "space-md": "1rem", "space-xl": "2rem", "space-lg": "1.5rem", "gutter": "1rem" }, "fontFamily": { "label-sm": ["JetBrains Mono"], "body-md": ["Space Grotesk"], "headline-lg": ["Syne"], "body-lg": ["Space Grotesk"], "headline-md": ["Syne"], "label-md": ["JetBrains Mono"], "label-lg": ["JetBrains Mono"], "headline-sm": ["Syne"], "headline-xl": ["Syne"], "body-sm": ["Space Grotesk"] }, "fontSize": { "label-sm": ["10px", { "lineHeight": "12px", "letterSpacing": "0.08em", "fontWeight": "500" }], "body-md": ["14px", { "lineHeight": "20px", "fontWeight": "400" }], "headline-lg": ["32px", { "lineHeight": "29px", "letterSpacing": "-0.03em", "fontWeight": "800" }], "body-lg": ["16px", { "lineHeight": "22px", "fontWeight": "500" }], "headline-md": ["24px", { "lineHeight": "22px", "letterSpacing": "-0.02em", "fontWeight": "800" }], "label-md": ["11px", { "lineHeight": "14px", "letterSpacing": "0.06em", "fontWeight": "600" }], "label-lg": ["13px", { "lineHeight": "16px", "letterSpacing": "0.05em", "fontWeight": "700" }], "headline-sm": ["18px", { "lineHeight": "18px", "letterSpacing": "-0.01em", "fontWeight": "700" }], "headline-xl": ["48px", { "lineHeight": "44px", "letterSpacing": "-0.04em", "fontWeight": "800" }], "body-sm": ["12px", { "lineHeight": "16px", "fontWeight": "400" }] } } } };</script></head><body class="bg-inverse-surface text-on-surface antialiased select-none"><header class="fixed top-0 left-0 right-0 z-50 flex flex-col border-b-2 border-on-surface"><div class="h-12 bg-on-surface text-surface flex items-center justify-between px-space-md cursor-grab active:cursor-grabbing" data-tauri-drag-region=""><div class="flex items-center gap-space-md"><div class="flex items-center gap-space-xs"><span class="font-headline-sm text-headline-sm uppercase tracking-wider text-surface">SYNCSPEAKER</span><span class="font-label-sm text-label-sm bg-surface-container-highest text-on-surface px-1 py-0.5 border border-surface font-bold uppercase">REV 0.1</span></div><div class="hidden md:flex items-center gap-space-xs px-2 py-1 bg-surface-container/10 border border-outline/40"><span class="w-2 h-2 bg-primary-container inline-block animate-neo-pulse"></span><span class="font-label-sm text-label-sm text-primary-container tracking-wider">ENGINE READY // PROTOCOL v1</span></div></div><div class="flex items-center gap-space-lg"><nav class="flex items-center bg-surface-container/20 p-0.5 border border-outline/50" data-active-classes="bg-primary-container text-on-primary-fixed border border-on-surface font-bold"><a class="px-3 py-1 font-label-md text-label-md uppercase tracking-wider text-surface hover:text-primary-container transition-colors" data-path="idle-matrix" href="#">IDLE</a><span class="text-outline text-label-sm">|</span><a class="px-3 py-1 font-label-md text-label-md uppercase tracking-wider text-surface hover:text-primary-container transition-colors" data-path="host-studio" href="#">HOST</a><span class="text-outline text-label-sm">|</span><a aria-current="page" class="px-3 py-1 uppercase tracking-wider transition-colors bg-primary-container text-on-primary-fixed border border-on-surface font-bold" data-path="client-stream" href="#">CLIENT</a></nav><div class="flex items-center border-l border-outline/40 pl-space-md gap-space-xs"><div class="w-8 h-8 rounded-full bg-primary flex items-center justify-center"><span class="material-symbols-outlined text-on-primary text-[18px]">person</span></div><div class="flex items-center"><button aria-label="Minimize window" class="w-7 h-7 flex items-center justify-center border border-outline/40 bg-surface-container/10 hover:bg-surface-container/30 text-surface transition-colors" type="button"><span class="material-symbols-outlined text-[14px]">remove</span></button><button aria-label="Maximize window" class="w-7 h-7 flex items-center justify-center border-t border-b border-r border-outline/40 bg-surface-container/10 hover:bg-surface-container/30 text-surface transition-colors" type="button"><span class="material-symbols-outlined text-[12px]">check_box_outline_blank</span></button><button aria-label="Close window" class="w-7 h-7 flex items-center justify-center border-t border-b border-r border-outline/40 bg-surface-container/10 hover:bg-error hover:text-on-error text-surface transition-colors" type="button"><span class="material-symbols-outlined text-[14px]">close</span></button></div></div></div></div><div class="h-8 bg-primary-container text-on-primary-fixed border-t-2 border-on-surface flex items-center overflow-hidden font-label-sm text-label-sm tracking-wider uppercase font-bold"><div class="animate-marquee whitespace-nowrap flex items-center gap-space-md"><span class="flex items-center gap-space-md"><span>HOST</span><span class="text-[10px]">✦</span><span>CLIENT</span><span class="text-[10px]">✦</span><span>48 KHZ PCM</span><span class="text-[10px]">✦</span><span>SUB-MS SYNC</span><span class="text-[10px]">✦</span><span>LAN ONLY</span><span class="text-[10px]">✦</span><span>MULTICAST UDP</span><span class="text-[10px]">✦</span><span>JITTER BUFFER ZERO</span><span class="text-[10px]">✦</span></span><span class="flex items-center gap-space-md"><span>HOST</span><span class="text-[10px]">✦</span><span>CLIENT</span><span class="text-[10px]">✦</span><span>48 KHZ PCM</span><span class="text-[10px]">✦</span><span>SUB-MS SYNC</span><span class="text-[10px]">✦</span><span>LAN ONLY</span><span class="text-[10px]">✦</span><span>MULTICAST UDP</span><span class="text-[10px]">✦</span><span>JITTER BUFFER ZERO</span><span class="text-[10px]">✦</span></span></div></div></header><aside class="fixed left-0 top-20 bottom-8 w-64 bg-surface-container-low border-r-2 border-on-surface z-40 flex flex-col justify-between p-space-md"><div class="flex flex-col gap-space-md"><div class="border-b-2 border-on-surface pb-space-xs"><span class="font-label-sm text-label-sm uppercase font-bold text-on-surface">HARDWARE RACK</span></div><nav class="flex flex-col gap-space-xs" data-active-classes="bg-primary-container text-on-primary-fixed border-2 border-on-surface font-bold"><a class="px-3 py-2 border-2 border-transparent font-label-md text-label-md uppercase text-on-surface-variant hover:border-on-surface hover:text-on-surface transition-all" data-path="host-studio" href="#">AUDIO ENGINE</a><a class="px-3 py-2 border-2 border-transparent font-label-md text-label-md uppercase text-on-surface-variant hover:border-on-surface hover:text-on-surface transition-all" data-path="stream-matrix" href="#">ROUTING MATRIX</a><a class="px-3 py-2 border-2 border-transparent font-label-md text-label-md uppercase text-on-surface-variant hover:border-on-surface hover:text-on-surface transition-all" data-path="network-telemetry" href="#">NET TELEMETRY</a><a class="px-3 py-2 border-2 border-transparent font-label-md text-label-md uppercase text-on-surface-variant hover:border-on-surface hover:text-on-surface transition-all" data-path="dsp-calibrator" href="#">DSP CALIBRATOR</a></nav></div><div class="border-2 border-on-surface bg-surface p-space-sm"><div class="flex justify-between items-center mb-1"><span class="font-label-sm text-label-sm uppercase font-bold text-on-surface">MASTER CLOCK</span><span class="font-label-sm text-label-sm text-primary font-bold">LOCKED</span></div><div class="font-label-lg text-label-lg font-bold text-on-surface font-mono">48.0000 kHz</div><div class="font-label-sm text-label-sm text-on-surface-variant">DRIFT: ±0.02 μs</div></div></aside><div class="pl-64"><main class="relative pt-20 pb-8 min-h-screen bg-surface"><div class="flex flex-col w-full">
+<div class="p-space-md flex flex-col gap-space-md">
+<div class="bg-on-surface text-surface p-space-md shadow-[4px_4px_0_theme(colors.on-surface)] flex flex-col gap-space-xs relative overflow-hidden">
+<div class="absolute -right-10 -bottom-10 opacity-5 pointer-events-none select-none">
+<span class="font-headline-xl text-[140px] leading-none uppercase font-extrabold text-surface">RX-01</span>
+</div>
+<div class="flex flex-wrap items-center justify-between gap-space-xs z-10">
+<div class="flex items-center gap-space-xs">
+<span class="inline-flex items-center gap-1.5 px-2 py-0.5 bg-tertiary text-on-tertiary font-label-sm text-label-sm uppercase font-bold tracking-wider">
+<span class="w-1.5 h-1.5 rounded-full bg-tertiary-fixed animate-neo-pulse"></span>
+            [● SYNC ACTIVE]
+          </span>
+<span class="font-label-sm text-label-sm text-surface/80 bg-surface/10 px-2 py-0.5 uppercase tracking-wider">NODE ID: RX-NORTH-STUDIO</span>
+</div>
+<div class="flex items-center gap-2">
+<button class="flex items-center gap-1 px-2 py-0.5 bg-surface/10 hover:bg-surface hover:text-on-surface transition-colors font-label-sm text-label-sm text-surface/90 uppercase tracking-widest active:translate-x-0.5 active:translate-y-0.5" id="btn-copy-host">
+<span class="material-symbols-outlined text-[13px]">content_copy</span>
+<span>HOST: 192.168.1.42:9875 // BUFFERED AUDIO CLUSTER</span>
+</button>
+<span class="hidden font-label-sm text-label-sm text-primary-container font-bold" id="copy-toast">COPIED</span>
+</div>
+</div>
+<div class="flex items-baseline justify-between z-10 mt-1">
+<h1 class="font-headline-xl text-headline-xl uppercase tracking-tight text-surface">RECEIVER STATION</h1>
+<div class="hidden lg:flex items-center gap-space-sm font-label-sm text-label-sm text-surface/60">
+<span>SAMPLE RATE: 48,000 HZ</span>
+<span>·</span>
+<span>CODEC: RAW LPCM 24-BIT</span>
+<span>·</span>
+<span>THREAD: REALTIME FIFO</span>
+</div>
+</div>
+</div>
+<div class="bg-primary-container text-on-primary-fixed p-space-md shadow-[4px_4px_0_theme(colors.on-surface)] flex flex-col md:flex-row md:items-center justify-between gap-space-md">
+<div class="flex flex-col gap-space-xs">
+<div class="flex items-center gap-2">
+<span class="w-2.5 h-2.5 bg-on-surface"></span>
+<span class="font-headline-lg text-headline-lg uppercase font-black tracking-tight">LOCKED // SUB-MS SYNC</span>
+</div>
+<p class="font-label-sm text-label-sm tracking-wider uppercase font-semibold text-on-primary-fixed-variant">
+          HARDWARE AUDIO CLOCK LOCKED TO HOST MASTER CLOCK // 0 DROPPED PACKETS
+        </p>
+</div>
+<div class="flex items-center gap-space-md self-start md:self-auto">
+<div class="bg-on-surface text-primary-container px-3 py-2 text-right shadow-[2px_2px_0_theme(colors.surface)]">
+<div class="font-label-sm text-label-sm uppercase opacity-75">DSP DELAY COMP</div>
+<div class="font-label-lg text-label-lg font-bold font-mono tracking-tight">-1.42 MS</div>
+</div>
+<div class="bg-on-surface text-tertiary-fixed px-3 py-2 text-right shadow-[2px_2px_0_theme(colors.surface)]">
+<div class="font-label-sm text-label-sm uppercase opacity-75">STREAM HEALTH</div>
+<div class="font-label-lg text-label-lg font-bold font-mono tracking-tight">100.0%</div>
+</div>
+</div>
+</div>
+<div class="grid grid-cols-1 md:grid-cols-2 gap-space-md">
+<div class="bg-surface-container-lowest text-on-surface p-space-md shadow-[4px_4px_0_theme(colors.on-surface)] flex flex-col justify-between gap-space-md">
+<div class="flex items-start justify-between border-b border-surface-container pb-2">
+<div>
+<span class="font-label-sm text-label-sm font-bold uppercase tracking-wider text-on-surface-variant block">QUADRANT 01 // TIME REF</span>
+<span class="font-headline-sm text-headline-sm uppercase font-bold text-on-surface">CLOCK OFFSET</span>
+</div>
+<span class="px-1.5 py-0.5 bg-tertiary-container text-on-tertiary-container font-label-sm text-label-sm font-bold">SUB-PTP</span>
+</div>
+<div class="flex items-baseline justify-between">
+<div class="font-headline-xl text-[44px] leading-none font-black font-mono tracking-tight text-on-surface" id="val-clock-offset">
+            ±0.21 MS
+          </div>
+<span class="font-label-sm text-label-sm text-tertiary font-bold tracking-widest">▲ STABLE</span>
+</div>
+<div class="flex flex-col gap-1.5">
+<div class="flex justify-between font-label-sm text-label-sm text-on-surface-variant uppercase">
+<span>-2.00 MS</span>
+<span class="text-on-surface font-bold text-[10px]">0.00 MS TARGET</span>
+<span>+2.00 MS</span>
+</div>
+<div class="grid grid-cols-21 gap-0.5 h-4 bg-surface-container-high p-0.5">
+<div class="bg-surface-variant"></div>
+<div class="bg-surface-variant"></div>
+<div class="bg-surface-variant"></div>
+<div class="bg-surface-variant"></div>
+<div class="bg-surface-variant"></div>
+<div class="bg-surface-variant"></div>
+<div class="bg-surface-variant"></div>
+<div class="bg-surface-variant"></div>
+<div class="bg-surface-variant"></div>
+<div class="bg-tertiary-fixed-dim"></div>
+<div class="bg-tertiary"></div>
+<div class="bg-tertiary-fixed-dim"></div>
+<div class="bg-surface-variant"></div>
+<div class="bg-surface-variant"></div>
+<div class="bg-surface-variant"></div>
+<div class="bg-surface-variant"></div>
+<div class="bg-surface-variant"></div>
+<div class="bg-surface-variant"></div>
+<div class="bg-surface-variant"></div>
+<div class="bg-surface-variant"></div>
+<div class="bg-surface-variant"></div>
+</div>
+<div class="font-label-sm text-label-sm text-on-surface-variant uppercase tracking-wider mt-1">
+            TARGET: < 1.00 MS // STATUS: OPTIMAL
+          </div>
+</div>
+</div>
+<div class="bg-surface-container-lowest text-on-surface p-space-md shadow-[4px_4px_0_theme(colors.on-surface)] flex flex-col justify-between gap-space-md">
+<div class="flex items-start justify-between border-b border-surface-container pb-2">
+<div>
+<span class="font-label-sm text-label-sm font-bold uppercase tracking-wider text-on-surface-variant block">QUADRANT 02 // UDP TRANSIT</span>
+<span class="font-headline-sm text-headline-sm uppercase font-bold text-on-surface">ROUND-TRIP TIME (RTT)</span>
+</div>
+<span class="px-1.5 py-0.5 bg-primary-container text-on-primary-container font-label-sm text-label-sm font-bold">LAN PHY</span>
+</div>
+<div class="flex items-baseline justify-between">
+<div class="font-headline-xl text-[44px] leading-none font-black font-mono tracking-tight text-on-surface" id="val-rtt">
+            2.4 MS
+          </div>
+<span class="font-label-sm text-label-sm text-on-surface-variant font-mono">PEAK: 3.1 MS</span>
+</div>
+<div class="flex flex-col gap-1.5">
+<div class="flex justify-between font-label-sm text-label-sm text-on-surface-variant uppercase">
+<span>PING SPECTRUM [0-20 MS]</span>
+<span class="font-mono text-tertiary font-bold" id="val-jitter-raw">JITTER: 0.12 MS</span>
+</div>
+<div class="grid grid-cols-16 gap-0.5 h-4 bg-surface-container-high p-0.5">
+<div class="bg-tertiary"></div>
+<div class="bg-tertiary"></div>
+<div class="bg-tertiary"></div>
+<div class="bg-tertiary"></div>
+<div class="bg-tertiary-fixed"></div>
+<div class="bg-surface-variant"></div>
+<div class="bg-surface-variant"></div>
+<div class="bg-surface-variant"></div>
+<div class="bg-surface-variant"></div>
+<div class="bg-surface-variant"></div>
+<div class="bg-surface-variant"></div>
+<div class="bg-surface-variant"></div>
+<div class="bg-surface-variant"></div>
+<div class="bg-surface-variant"></div>
+<div class="bg-surface-variant"></div>
+<div class="bg-surface-variant"></div>
+</div>
+<div class="font-label-sm text-label-sm text-on-surface-variant uppercase tracking-wider mt-1">
+            LAN JITTER: 0.12 MS // LOSS: 0 PKTS
+          </div>
+</div>
+</div>
+<div class="bg-surface-container-lowest text-on-surface p-space-md shadow-[4px_4px_0_theme(colors.on-surface)] flex flex-col justify-between gap-space-md">
+<div class="flex items-start justify-between border-b border-surface-container pb-2">
+<div>
+<span class="font-label-sm text-label-sm font-bold uppercase tracking-wider text-on-surface-variant block">QUADRANT 03 // CLOCK SKEW</span>
+<span class="font-headline-sm text-headline-sm uppercase font-bold text-on-surface">DRIFT RATE</span>
+</div>
+<span class="px-1.5 py-0.5 bg-surface-container text-on-surface-variant font-label-sm text-label-sm font-bold">PLL LOCK</span>
+</div>
+<div class="flex items-baseline justify-between">
+<div class="font-headline-xl text-[44px] leading-none font-black font-mono tracking-tight text-on-surface" id="val-drift">
+            0.01 MS/S
+          </div>
+<span class="font-label-sm text-label-sm text-primary font-bold font-mono">CORR: +2 PPM</span>
+</div>
+<div class="flex flex-col gap-1.5">
+<div class="flex justify-between font-label-sm text-label-sm text-on-surface-variant uppercase">
+<span>RESAMPLE OFFSET</span>
+<span class="font-mono text-on-surface">SMOOTHING ACTIVE</span>
+</div>
+<div class="grid grid-cols-16 gap-0.5 h-4 bg-surface-container-high p-0.5">
+<div class="bg-surface-variant"></div>
+<div class="bg-surface-variant"></div>
+<div class="bg-surface-variant"></div>
+<div class="bg-surface-variant"></div>
+<div class="bg-surface-variant"></div>
+<div class="bg-surface-variant"></div>
+<div class="bg-surface-variant"></div>
+<div class="bg-primary"></div>
+<div class="bg-primary-fixed"></div>
+<div class="bg-surface-variant"></div>
+<div class="bg-surface-variant"></div>
+<div class="bg-surface-variant"></div>
+<div class="bg-surface-variant"></div>
+<div class="bg-surface-variant"></div>
+<div class="bg-surface-variant"></div>
+<div class="bg-surface-variant"></div>
+</div>
+<div class="font-label-sm text-label-sm text-on-surface-variant uppercase tracking-wider mt-1">
+            DSP RESAMPLER CORRECTION: ACTIVE (+2 PPM)
+          </div>
+</div>
+</div>
+<div class="bg-surface-container-lowest text-on-surface p-space-md shadow-[4px_4px_0_theme(colors.on-surface)] flex flex-col justify-between gap-space-md">
+<div class="flex items-start justify-between border-b border-surface-container pb-2">
+<div>
+<span class="font-label-sm text-label-sm font-bold uppercase tracking-wider text-on-surface-variant block">QUADRANT 04 // RING BUFFER</span>
+<span class="font-headline-sm text-headline-sm uppercase font-bold text-on-surface">JITTER BUFFER</span>
+</div>
+<span class="px-1.5 py-0.5 bg-primary text-on-primary font-label-sm text-label-sm font-bold">5760 FRAMES</span>
+</div>
+<div class="flex items-baseline justify-between">
+<div class="font-headline-xl text-[44px] leading-none font-black font-mono tracking-tight text-on-surface" id="val-jitter-buffer">
+            120 MS
+          </div>
+<span class="font-label-sm text-label-sm text-primary font-bold uppercase">80% COMMITTED</span>
+</div>
+<div class="flex flex-col gap-1.5">
+<div class="flex justify-between font-label-sm text-label-sm text-on-surface-variant uppercase">
+<span>FILL LEVEL</span>
+<span class="font-mono text-on-surface font-bold">120 / 150 MS</span>
+</div>
+<div class="grid grid-cols-20 gap-0.5 h-4 bg-surface-container-high p-0.5">
+<div class="bg-primary-container"></div>
+<div class="bg-primary-container"></div>
+<div class="bg-primary-container"></div>
+<div class="bg-primary-container"></div>
+<div class="bg-primary-container"></div>
+<div class="bg-primary-container"></div>
+<div class="bg-primary-container"></div>
+<div class="bg-primary-container"></div>
+<div class="bg-primary-container"></div>
+<div class="bg-primary-container"></div>
+<div class="bg-primary-container"></div>
+<div class="bg-primary-container"></div>
+<div class="bg-primary-container"></div>
+<div class="bg-primary-container"></div>
+<div class="bg-primary-container"></div>
+<div class="bg-primary-container"></div>
+<div class="bg-surface-variant"></div>
+<div class="bg-surface-variant"></div>
+<div class="bg-surface-variant"></div>
+<div class="bg-surface-variant"></div>
+</div>
+<div class="font-label-sm text-label-sm text-on-surface-variant uppercase tracking-wider mt-1">
+            CAPACITY: 80% / 150 MS SAFE MARGIN
+          </div>
+</div>
+</div>
+</div>
+<div class="bg-surface-container-low text-on-surface p-space-md shadow-[4px_4px_0_theme(colors.on-surface)] flex flex-col gap-space-md">
+<div class="flex flex-wrap items-center justify-between border-b border-surface-container-highest pb-space-xs gap-2">
+<div class="flex items-center gap-2">
+<span class="material-symbols-outlined text-[18px] text-primary">speaker_group</span>
+<span class="font-headline-sm text-headline-sm uppercase font-black tracking-tight">HARDWARE OUTPUT CONTROL</span>
+</div>
+<div class="flex items-center gap-space-xs font-label-sm text-label-sm text-on-surface-variant font-mono">
+<span>ENDPOINT: ALSA/COREAUDIO</span>
+<span>·</span>
+<span class="text-tertiary font-bold">READY</span>
+</div>
+</div>
+<div class="grid grid-cols-1 lg:grid-cols-12 gap-space-md items-end">
+<div class="lg:col-span-5 flex flex-col gap-1.5">
+<label class="font-label-sm text-label-sm uppercase font-bold text-on-surface tracking-wider" for="device-select">
+            AUDIO OUTPUT DEVICE
+          </label>
+<div class="relative">
+<select class="w-full bg-surface-container-lowest text-on-surface font-body-md text-body-md py-2.5 px-3 uppercase tracking-wide appearance-none focus:outline-none focus:bg-surface-container-high transition-colors font-mono cursor-pointer shadow-[2px_2px_0_theme(colors.on-surface)]" id="device-select">
+<option value="mac-air">MacBook Air Speakers (Default CoreAudio 48kHz)</option>
+<option value="ext-dac">External DAC / Headphones (Stereo 96kHz)</option>
+<option value="aggregate">BlackHole 16ch Virtual Stream Matrix</option>
+</select>
+<div class="pointer-events-none absolute inset-y-0 right-0 flex items-center px-3 text-on-surface">
+<span class="material-symbols-outlined text-[16px]">arrow_drop_down</span>
+</div>
+</div>
+<div class="flex justify-between font-label-sm text-label-sm text-on-surface-variant font-mono">
+<span>DRIVER: COREAUDIO LOW-LATENCY</span>
+<span>EXCLUSIVE MODE: ON</span>
+</div>
+</div>
+<div class="lg:col-span-4 flex flex-col gap-1.5">
+<div class="flex justify-between items-baseline">
+<label class="font-label-sm text-label-sm uppercase font-bold text-on-surface tracking-wider" for="volume-fader">
+              CLIENT MASTER GAIN
+            </label>
+<span class="font-label-md text-label-md font-mono font-bold text-on-surface" id="volume-readout">
+              82% / -3.6 dB
+            </span>
+</div>
+<div class="relative h-11 bg-surface-container-lowest flex items-center px-2 shadow-[2px_2px_0_theme(colors.on-surface)]">
+<div class="absolute inset-y-0 left-0 bg-primary-container" id="fader-track-fill" style="width: 82%;"></div>
+<div class="absolute inset-x-0 h-1 bg-on-surface/20 pointer-events-none"></div>
+<input class="w-full h-full opacity-0 cursor-ew-resize z-20 relative" id="volume-fader" max="100" min="0" type="range" value="82"/>
+<div class="absolute w-5 h-8 bg-on-surface z-10 pointer-events-none shadow-[1px_1px_0_theme(colors.surface)] flex items-center justify-center -ml-2.5" id="fader-thumb" style="left: 82%;">
+<div class="w-0.5 h-4 bg-surface"></div>
+</div>
+</div>
+<div class="flex justify-between font-label-sm text-label-sm text-on-surface-variant font-mono text-[9px]">
+<span>-∞</span>
+<span>-24 dB</span>
+<span>-12 dB</span>
+<span>-6 dB</span>
+<span>0 dB</span>
+</div>
+</div>
+<div class="lg:col-span-3 flex items-center gap-space-sm">
+<button class="flex-1 h-11 bg-surface-container-lowest hover:bg-surface-container-high text-on-surface font-label-md text-label-md uppercase font-bold tracking-wider shadow-[2px_2px_0_theme(colors.on-surface)] active:translate-x-0.5 active:translate-y-0.5 active:shadow-none transition-all flex items-center justify-center gap-1.5" id="btn-mute" type="button">
+<span class="material-symbols-outlined text-[16px]">volume_off</span>
+<span>MUTE</span>
+</button>
+<button class="flex-1 h-11 bg-on-surface hover:bg-error text-surface hover:text-on-error font-label-md text-label-md uppercase font-bold tracking-wider shadow-[2px_2px_0_theme(colors.on-surface)] active:translate-x-0.5 active:translate-y-0.5 active:shadow-none transition-all flex items-center justify-center gap-1" id="btn-disconnect" type="button">
+<span>DISCONNECT</span>
+<span class="text-[12px] font-mono">⎋</span>
+</button>
+</div>
+</div>
+</div>
+<div class="bg-surface text-on-surface-variant p-space-sm flex flex-wrap items-center justify-between font-label-sm text-label-sm gap-space-sm">
+<div class="flex items-center gap-space-md">
+<span class="flex items-center gap-1">
+<span class="w-1.5 h-1.5 bg-tertiary-fixed inline-block"></span>
+<span>TAURI IPC BRIDGE: HEALTHY</span>
+</span>
+<span>·</span>
+<span class="font-mono">PACKET SEQ: #1,849,204</span>
+<span>·</span>
+<span class="font-mono">PAYLOAD: UDP_MULTICAST 0xEF01</span>
+</div>
+<div class="flex items-center gap-space-sm">
+<span class="font-mono uppercase">MTU: 1500 BYTES</span>
+<span>·</span>
+<span class="text-on-surface font-bold">HARDWARE SYNC LOCK ACTIVE</span>
+</div>
+</div>
+</div>
+</div>
+<script>
+  (function initReceiverStation() {
+    const fader = document.getElementById('volume-fader');
+    const readout = document.getElementById('volume-readout');
+    const faderFill = document.getElementById('fader-track-fill');
+    const faderThumb = document.getElementById('fader-thumb');
+    const muteBtn = document.getElementById('btn-mute');
+    let isMuted = false;
+    let preMuteVal = 82;
+
+    function updateVolume(val) {
+      faderFill.style.width = val + '%';
+      faderThumb.style.left = val + '%';
+      if (val === 0) {
+        readout.innerText = '0% / -INF dB';
+      } else {
+        const dB = ((val / 100) * 20 - 20).toFixed(1);
+        readout.innerText = val + '% / ' + (val === 100 ? '0.0 dB' : dB + ' dB');
+      }
+    }
+
+    if (fader) {
+      fader.addEventListener('input', (e) => {
+        const val = parseInt(e.target.value, 10);
+        if (isMuted && val > 0) {
+          isMuted = false;
+          muteBtn.classList.remove('bg-error', 'text-on-error');
+          muteBtn.classList.add('bg-surface-container-lowest', 'text-on-surface');
+        }
+        updateVolume(val);
+      });
+    }
+
+    if (muteBtn) {
+      muteBtn.addEventListener('click', () => {
+        isMuted = !isMuted;
+        if (isMuted) {
+          preMuteVal = parseInt(fader.value, 10);
+          fader.value = 0;
+          updateVolume(0);
+          muteBtn.classList.add('bg-error', 'text-on-error');
+          muteBtn.classList.remove('bg-surface-container-lowest', 'text-on-surface');
+        } else {
+          fader.value = preMuteVal || 82;
+          updateVolume(parseInt(fader.value, 10));
+          muteBtn.classList.remove('bg-error', 'text-on-error');
+          muteBtn.classList.add('bg-surface-container-lowest', 'text-on-surface');
+        }
+      });
+    }
+
+    const copyBtn = document.getElementById('btn-copy-host');
+    const copyToast = document.getElementById('copy-toast');
+    if (copyBtn && copyToast) {
+      copyBtn.addEventListener('click', () => {
+        navigator.clipboard?.writeText('192.168.1.42:9875').catch(() => {});
+        copyToast.classList.remove('hidden');
+        setTimeout(() => {
+          copyToast.classList.add('hidden');
+        }, 1500);
+      });
+    }
+
+    const offsetElem = document.getElementById('val-clock-offset');
+    const rttElem = document.getElementById('val-rtt');
+    const jitterRawElem = document.getElementById('val-jitter-raw');
+    const driftElem = document.getElementById('val-drift');
+
+    setInterval(() => {
+      if (offsetElem) {
+        const jitteredOffset = (0.20 + (Math.random() * 0.04 - 0.02)).toFixed(2);
+        offsetElem.innerText = '\u00B1' + jitteredOffset + ' MS';
+      }
+      if (rttElem) {
+        const jitteredRtt = (2.4 + (Math.random() * 0.2 - 0.1)).toFixed(1);
+        rttElem.innerText = jitteredRtt + ' MS';
+      }
+      if (jitterRawElem) {
+        const j = (0.12 + (Math.random() * 0.04 - 0.02)).toFixed(2);
+        jitterRawElem.innerText = 'JITTER: ' + j + ' MS';
+      }
+      if (driftElem) {
+        const d = (0.01 + (Math.random() * 0.004 - 0.002)).toFixed(2);
+        driftElem.innerText = d + ' MS/S';
+      }
+    }, 1800);
+
+    const disconnectBtn = document.getElementById('btn-disconnect');
+    if (disconnectBtn) {
+      disconnectBtn.addEventListener('click', () => {
+        disconnectBtn.innerText = 'DISCONNECTING...';
+        setTimeout(() => {
+          disconnectBtn.innerText = 'DISCONNECTED';
+          disconnectBtn.classList.add('bg-error', 'text-on-error');
+        }, 400);
+      });
+    }
+  })();
+</script></main></div><footer class="fixed bottom-0 left-0 right-0 h-8 bg-inverse-surface text-surface border-t-2 border-on-surface z-50 flex items-center justify-between px-space-md font-label-sm text-label-sm"><div class="flex items-center gap-space-md"><span>STATUS: ARMED</span><span class="text-outline">|</span><span>BUFFER: 64 SAMPLES (1.33ms)</span><span class="text-outline">|</span><span>CHANNELS: 2 IN / 8 OUT</span></div><div class="flex items-center gap-space-sm"><span class="w-1.5 h-1.5 bg-tertiary-fixed inline-block"></span><span class="font-mono uppercase">TAURI CORE 2.0.4 ACTIVE</span></div></footer></body></html>

@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::collections::VecDeque;
 use anyhow::{Context, Result};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use tracing::{info, warn, error};
+use tracing::{error, info};
 
 /// Audio output configuration
 #[derive(Debug, Clone)]

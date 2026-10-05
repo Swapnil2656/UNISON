@@ -3,7 +3,7 @@
 //! Advertises and discovers SyncSpeaker services on the local network.
 
 use anyhow::Result;
-use tracing::{info, warn};
+use tracing::info;
 use serde::{Deserialize, Serialize};
 
 /// Service type for mDNS advertisement
