@@ -79,6 +79,7 @@ impl StreamServer {
                 match listener.accept().await {
                     Ok((stream, peer_addr)) => {
                         info!("New connection from {}", peer_addr);
+                        let _ = stream.set_nodelay(true);
                         let clients = clients.clone();
                         let audio_rx = audio_tx.subscribe();
 
@@ -157,23 +158,40 @@ async fn handle_client(
 
     // Split the TCP stream for concurrent read/write
     let (mut reader, mut writer) = stream.into_split();
+    
+    // Channel for sending control messages back to the client
+    let (control_tx, mut control_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(32);
 
-    // Forward audio packets to this client
+    // Forward audio packets and control messages to this client
     let client_name = client_info.device_name.clone();
     let forward_handle = tokio::spawn(async move {
         loop {
-            match audio_rx.recv().await {
-                Ok(data) => {
-                    if let Err(e) = writer.write_all(&data).await {
-                        warn!("Failed to send to {}: {}", client_name, e);
-                        break;
+            tokio::select! {
+                audio_res = audio_rx.recv() => {
+                    match audio_res {
+                        Ok(data) => {
+                            if let Err(e) = writer.write_all(&data).await {
+                                warn!("Failed to send audio to {}: {}", client_name, e);
+                                break;
+                            }
+                        }
+                        Err(broadcast::error::RecvError::Lagged(n)) => {
+                            warn!("Client {} lagged by {} messages", client_name, n);
+                        }
+                        Err(broadcast::error::RecvError::Closed) => {
+                            break;
+                        }
                     }
                 }
-                Err(broadcast::error::RecvError::Lagged(n)) => {
-                    warn!("Client {} lagged by {} messages", client_name, n);
-                }
-                Err(broadcast::error::RecvError::Closed) => {
-                    break;
+                control_res = control_rx.recv() => {
+                    if let Some(data) = control_res {
+                        if let Err(e) = writer.write_all(&data).await {
+                            warn!("Failed to send control msg to {}: {}", client_name, e);
+                            break;
+                        }
+                    } else {
+                        break;
+                    }
                 }
             }
         }
@@ -182,12 +200,54 @@ async fn handle_client(
     // Read incoming messages from client (sync requests, control)
     let device_id = client_info.device_id;
     let _read_handle = tokio::spawn(async move {
-        let mut buf = vec![0u8; 4096];
+        let mut read_buf = vec![0u8; 65536];
+        let mut partial = Vec::new();
+        
         loop {
-            match reader.read(&mut buf).await {
+            match reader.read(&mut read_buf).await {
                 Ok(0) => break, // connection closed
-                Ok(_n) => {
-                    // TODO: Parse incoming messages (sync requests, etc.)
+                Ok(n) => {
+                    partial.extend_from_slice(&read_buf[..n]);
+                    
+                    loop {
+                        if partial.len() < proto::HEADER_SIZE {
+                            break;
+                        }
+                        match proto::decode(&partial) {
+                            Ok((msg, consumed)) => {
+                                if let Message::SyncRequest(req) = msg {
+                                    let host_recv_time = std::time::SystemTime::now()
+                                        .duration_since(std::time::UNIX_EPOCH)
+                                        .unwrap()
+                                        .as_nanos() as u64;
+                                        
+                                    let host_send_time = std::time::SystemTime::now()
+                                        .duration_since(std::time::UNIX_EPOCH)
+                                        .unwrap()
+                                        .as_nanos() as u64;
+                                        
+                                    let resp = Message::SyncResponse(proto::SyncResponse {
+                                        client_send_time: req.client_send_time,
+                                        host_recv_time,
+                                        host_send_time,
+                                    });
+                                    
+                                    if let Ok(bytes) = proto::encode(&resp) {
+                                        let _ = control_tx.send(bytes).await;
+                                    }
+                                }
+                                partial.drain(..consumed);
+                            }
+                            Err(proto::ProtocolError::IncompleteMessage { .. }) => {
+                                break;
+                            }
+                            Err(e) => {
+                                warn!("Server decode error: {}", e);
+                                partial.clear();
+                                break;
+                            }
+                        }
+                    }
                 }
                 Err(e) => {
                     warn!("Read error from client: {}", e);

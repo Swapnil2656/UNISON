@@ -1,5 +1,6 @@
 import { useState, useEffect } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { open } from "@tauri-apps/plugin-dialog";
 import "./App.css";
 
 interface AppInfo {
@@ -17,10 +18,17 @@ interface AppStatus {
 
 type AppMode = "idle" | "host" | "client";
 
+interface SyncDiagnostics {
+  offset_ms: number;
+  rtt_ms: number;
+  drift_ms_per_sec: number;
+}
+
 function App() {
   const [mode, setMode] = useState<AppMode>("idle");
   const [appInfo, setAppInfo] = useState<AppInfo | null>(null);
   const [status, setStatus] = useState<AppStatus | null>(null);
+  const [syncDiag, setSyncDiag] = useState<SyncDiagnostics | null>(null);
   const [hostAddress, setHostAddress] = useState("");
   const [statusMessage, setStatusMessage] = useState("");
   const [isLoading, setIsLoading] = useState(false);
@@ -28,15 +36,45 @@ function App() {
   useEffect(() => {
     invoke<AppInfo>("get_app_info").then(setAppInfo);
     invoke<AppStatus>("get_status").then(setStatus);
+
+    const interval = setInterval(async () => {
+      try {
+        const currentStatus = await invoke<AppStatus>("get_status");
+        setStatus(currentStatus);
+        
+        // If modeRef was needed, we can just check mode, but mode in useEffect is stale
+        // Let's just always try to fetch diagnostics. If not connected, it returns zeros.
+        const diag = await invoke<SyncDiagnostics>("get_sync_diagnostics");
+        setSyncDiag(diag);
+      } catch (e) {
+        console.error("Status check failed", e);
+      }
+    }, 1000);
+
+    return () => clearInterval(interval);
   }, []);
 
   const handleStartHost = async () => {
-    setIsLoading(true);
-    setStatusMessage("");
     try {
-      // For now, use a hardcoded test — in production we'd use the file dialog
+      const selected = await open({
+        multiple: false,
+        filters: [{
+          name: 'Audio Files',
+          extensions: ['wav']
+        }]
+      });
+      
+      if (!selected) {
+        return; // User cancelled
+      }
+      
+      const filePath = Array.isArray(selected) ? selected[0] : selected;
+      
+      setIsLoading(true);
+      setStatusMessage("");
+      
       const result = await invoke<string>("start_host", {
-        filePath: "/tmp/test.wav",
+        filePath: filePath,
       });
       setMode("host");
       setStatusMessage(result);
@@ -232,15 +270,21 @@ function App() {
               <div className="diag-grid">
                 <div className="diag-item">
                   <span className="diag-label">Clock Offset</span>
-                  <span className="diag-value">— ms</span>
+                  <span className="diag-value">
+                    {syncDiag ? `${syncDiag.offset_ms.toFixed(2)} ms` : "—"}
+                  </span>
                 </div>
                 <div className="diag-item">
                   <span className="diag-label">RTT</span>
-                  <span className="diag-value">— ms</span>
+                  <span className="diag-value">
+                    {syncDiag ? `${syncDiag.rtt_ms.toFixed(2)} ms` : "—"}
+                  </span>
                 </div>
                 <div className="diag-item">
                   <span className="diag-label">Drift</span>
-                  <span className="diag-value">— ms/s</span>
+                  <span className="diag-value">
+                    {syncDiag ? `${syncDiag.drift_ms_per_sec.toFixed(3)} ms/s` : "—"}
+                  </span>
                 </div>
                 <div className="diag-item">
                   <span className="diag-label">Buffer</span>

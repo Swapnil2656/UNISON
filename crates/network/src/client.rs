@@ -41,13 +41,15 @@ impl StreamClient {
         &mut self,
         host: &str,
         port: u16,
-    ) -> Result<tokio::sync::mpsc::Receiver<Message>> {
+    ) -> Result<(tokio::sync::mpsc::Receiver<Message>, tokio::sync::mpsc::Sender<Message>)> {
         self.state = ConnectionState::Connecting;
         info!("Connecting to {}:{}", host, port);
 
         let mut stream = TcpStream::connect(format!("{}:{}", host, port))
             .await
             .with_context(|| format!("Failed to connect to {}:{}", host, port))?;
+            
+        stream.set_nodelay(true)?;
 
         // Send Hello
         let hello = Message::Hello(proto::HelloMessage {
@@ -89,8 +91,22 @@ impl StreamClient {
 
         self.state = ConnectionState::Connected;
 
-        // Create message channel
-        let (tx, rx) = tokio::sync::mpsc::channel(512);
+        let (mut read_half, mut write_half) = stream.into_split();
+
+        // Create message channels
+        let (rx_tx, rx_rx) = tokio::sync::mpsc::channel(512); // From server to UI
+        let (tx_tx, mut tx_rx) = tokio::sync::mpsc::channel::<Message>(512); // From UI to server
+
+        // Spawn writer task
+        tokio::spawn(async move {
+            while let Some(msg) = tx_rx.recv().await {
+                if let Ok(bytes) = proto::encode(&msg) {
+                    if write_half.write_all(&bytes).await.is_err() {
+                        break;
+                    }
+                }
+            }
+        });
 
         // Spawn reader task
         tokio::spawn(async move {
@@ -98,7 +114,7 @@ impl StreamClient {
             let mut partial = Vec::new();
 
             loop {
-                match stream.read(&mut read_buf).await {
+                match read_half.read(&mut read_buf).await {
                     Ok(0) => {
                         info!("Host disconnected");
                         break;
@@ -115,7 +131,7 @@ impl StreamClient {
                             match proto::decode(&partial) {
                                 Ok((msg, consumed)) => {
                                     debug!("Received {:?}", msg.msg_type());
-                                    if tx.send(msg).await.is_err() {
+                                    if rx_tx.send(msg).await.is_err() {
                                         return; // receiver dropped
                                     }
                                     partial.drain(..consumed);
@@ -140,7 +156,7 @@ impl StreamClient {
         });
 
         self.state = ConnectionState::Streaming;
-        Ok(rx)
+        Ok((rx_rx, tx_tx))
     }
 
     pub fn state(&self) -> &ConnectionState {

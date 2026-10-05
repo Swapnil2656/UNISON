@@ -105,14 +105,12 @@ fn encode_payload(msg: &Message) -> Result<Vec<u8>, ProtocolError> {
             buf.write_u8(welcome.codec as u8)?;
         }
         Message::SyncRequest(req) => {
-            buf.write_u64::<LittleEndian>(req.t1)?;
-            buf.write_u32::<LittleEndian>(req.sequence)?;
+            buf.write_u64::<LittleEndian>(req.client_send_time)?;
         }
         Message::SyncResponse(resp) => {
-            buf.write_u64::<LittleEndian>(resp.t1)?;
-            buf.write_u64::<LittleEndian>(resp.t2)?;
-            buf.write_u64::<LittleEndian>(resp.t3)?;
-            buf.write_u32::<LittleEndian>(resp.sequence)?;
+            buf.write_u64::<LittleEndian>(resp.client_send_time)?;
+            buf.write_u64::<LittleEndian>(resp.host_recv_time)?;
+            buf.write_u64::<LittleEndian>(resp.host_send_time)?;
         }
         Message::StreamInfo(info) => {
             let json = serde_json::to_vec(info)
@@ -194,16 +192,14 @@ fn decode_payload(msg_type: MessageType, payload: &[u8]) -> Result<Message, Prot
             }))
         }
         MessageType::SyncRequest => {
-            let t1 = cursor.read_u64::<LittleEndian>()?;
-            let sequence = cursor.read_u32::<LittleEndian>()?;
-            Ok(Message::SyncRequest(SyncRequest { t1, sequence }))
+            let client_send_time = cursor.read_u64::<LittleEndian>()?;
+            Ok(Message::SyncRequest(SyncRequest { client_send_time }))
         }
         MessageType::SyncResponse => {
-            let t1 = cursor.read_u64::<LittleEndian>()?;
-            let t2 = cursor.read_u64::<LittleEndian>()?;
-            let t3 = cursor.read_u64::<LittleEndian>()?;
-            let sequence = cursor.read_u32::<LittleEndian>()?;
-            Ok(Message::SyncResponse(SyncResponse { t1, t2, t3, sequence }))
+            let client_send_time = cursor.read_u64::<LittleEndian>()?;
+            let host_recv_time = cursor.read_u64::<LittleEndian>()?;
+            let host_send_time = cursor.read_u64::<LittleEndian>()?;
+            Ok(Message::SyncResponse(SyncResponse { client_send_time, host_recv_time, host_send_time }))
         }
         MessageType::StreamInfo => {
             let info: StreamInfo = serde_json::from_slice(payload)

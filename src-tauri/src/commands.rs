@@ -6,6 +6,7 @@ use std::sync::{Mutex, OnceLock};
 
 static STOP_HOST_TX: OnceLock<Mutex<Option<std::sync::mpsc::Sender<()>>>> = OnceLock::new();
 static STOP_CLIENT_TX: OnceLock<Mutex<Option<std::sync::mpsc::Sender<()>>>> = OnceLock::new();
+static GLOBAL_SYNC: OnceLock<std::sync::Arc<tokio::sync::RwLock<syncspeaker_sync::ClockSync>>> = OnceLock::new();
 static ACTIVE_SERVER: OnceLock<Mutex<Option<syncspeaker_network::StreamServer>>> = OnceLock::new();
 
 /// Application info returned to the frontend
@@ -124,38 +125,27 @@ pub async fn start_host(file_path: String) -> Result<String, String> {
     // Feed audio to local jitter buffer and broadcast to clients
     let packets_clone = packets.clone();
     tokio::spawn(async move {
-        let mut loop_count = 0;
-        loop {
-            tracing::info!("Starting stream loop {}", loop_count);
-            for packet in &packets_clone {
-                // Adjust timestamp for the current loop iteration
-                // Each loop adds 5000ms (5 seconds) to the timestamp
-                let mut p = packet.clone();
-                p.timestamp += loop_count * 5_000_000_000;
-                
-                // Push to local jitter buffer
-                {
-                    let mut jb = jitter.lock().unwrap();
-                    jb.push(p.clone());
-                }
+        tracing::info!("Starting stream for selected file");
+        for packet in &packets_clone {
+            // Push to local jitter buffer
+            {
+                let mut jb = jitter.lock().unwrap();
+                jb.push(packet.clone());
+            }
 
-                // Broadcast to network clients
-                if let Some(m) = ACTIVE_SERVER.get() {
-                    if let Some(server) = m.lock().unwrap().as_ref() {
-                        if let Err(e) = server.broadcast_audio(&p) {
-                            tracing::warn!("Broadcast error: {}", e);
-                        }
+            // Broadcast to network clients
+            if let Some(m) = ACTIVE_SERVER.get() {
+                if let Some(server) = m.lock().unwrap().as_ref() {
+                    if let Err(e) = server.broadcast_audio(packet) {
+                        tracing::warn!("Broadcast error: {}", e);
                     }
                 }
-
-                // Pace the streaming ahead of playback time
-                tokio::time::sleep(std::time::Duration::from_millis(15)).await;
             }
-            loop_count += 1;
-            // The audio is 5 seconds long, and we stream it in ~3.75s (250 packets * 15ms).
-            // Sleep the remaining time so the next loop starts exactly on time.
-            tokio::time::sleep(std::time::Duration::from_millis(1250)).await;
+
+            // Pace the streaming ahead of playback time
+            tokio::time::sleep(std::time::Duration::from_millis(15)).await;
         }
+        tracing::info!("Finished streaming all packets");
     });
 
     Ok(format!(
@@ -191,7 +181,7 @@ pub async fn connect_client(host: String, port: Option<u16>) -> Result<String, S
     let device_name = hostname.to_string_lossy().to_string();
 
     let mut client = syncspeaker_network::StreamClient::new(device_name);
-    let mut rx = client
+    let (mut rx, tx) = client
         .connect(&host, port)
         .await
         .map_err(|e| format!("Connection failed: {}", e))?;
@@ -215,7 +205,16 @@ pub async fn connect_client(host: String, port: Option<u16>) -> Result<String, S
     STOP_CLIENT_TX.get_or_init(|| Mutex::new(None)).lock().unwrap().replace(stop_tx);
 
     // Initialize Sync Engine
-    let sync_engine = std::sync::Arc::new(tokio::sync::RwLock::new(syncspeaker_sync::ClockSync::new()));
+    let sync_engine = GLOBAL_SYNC.get_or_init(|| {
+        std::sync::Arc::new(tokio::sync::RwLock::new(syncspeaker_sync::ClockSync::new()))
+    }).clone();
+    
+    // Reset sync on new connection
+    {
+        let mut sync = sync_engine.blocking_write();
+        sync.reset();
+    }
+    
     let jitter = std::sync::Arc::new(std::sync::Mutex::new(syncspeaker_audio::JitterBuffer::new(50, 1000, 20)));
 
     // Scheduler task for Client
@@ -257,12 +256,27 @@ pub async fn connect_client(host: String, port: Option<u16>) -> Result<String, S
     });
 
     // Process incoming messages
+    let sync_for_rx = sync_engine.clone();
     tokio::spawn(async move {
         while let Some(msg) = rx.recv().await {
             match msg {
                 syncspeaker_protocol::Message::AudioData(packet) => {
                     let mut jb = jitter.lock().unwrap();
                     jb.push(packet);
+                }
+                syncspeaker_protocol::Message::SyncResponse(resp) => {
+                    let client_recv_time = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap()
+                        .as_nanos() as u64;
+                    
+                    let mut sync = sync_for_rx.write().await;
+                    sync.add_measurement(
+                        resp.client_send_time,
+                        resp.host_recv_time,
+                        resp.host_send_time,
+                        client_recv_time
+                    );
                 }
                 syncspeaker_protocol::Message::Play => {
                     tracing::info!("Received Play command");
@@ -279,6 +293,25 @@ pub async fn connect_client(host: String, port: Option<u16>) -> Result<String, S
             }
         }
         tracing::info!("Message channel closed");
+    });
+
+    // Clock Sync background task (sends SyncRequests)
+    let sync_for_tx = sync_engine.clone();
+    tokio::spawn(async move {
+        loop {
+            let interval = sync_for_tx.read().await.suggested_interval();
+            tokio::time::sleep(interval).await;
+            
+            let client_send_time = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos() as u64;
+                
+            let req = syncspeaker_protocol::SyncRequest { client_send_time };
+            if tx.send(syncspeaker_protocol::Message::SyncRequest(req)).await.is_err() {
+                break; // Disconnected
+            }
+        }
     });
 
     Ok(format!("Connected to {}:{}", host, port))
@@ -304,5 +337,31 @@ pub fn get_status() -> AppStatus {
         is_playing: false,
         connected_clients: 0,
         message: "Ready".to_string(),
+    }
+}
+
+#[derive(serde::Serialize)]
+pub struct SyncDiagnosticsDto {
+    pub offset_ms: f64,
+    pub rtt_ms: f64,
+    pub drift_ms_per_sec: f64,
+}
+
+#[tauri::command]
+pub async fn get_sync_diagnostics() -> Result<SyncDiagnosticsDto, String> {
+    if let Some(sync_arc) = GLOBAL_SYNC.get() {
+        let sync = sync_arc.read().await;
+        let diag = sync.diagnostics();
+        Ok(SyncDiagnosticsDto {
+            offset_ms: diag.offset_ms,
+            rtt_ms: diag.rtt_ms,
+            drift_ms_per_sec: diag.drift_ms_per_sec,
+        })
+    } else {
+        Ok(SyncDiagnosticsDto {
+            offset_ms: 0.0,
+            rtt_ms: 0.0,
+            drift_ms_per_sec: 0.0,
+        })
     }
 }

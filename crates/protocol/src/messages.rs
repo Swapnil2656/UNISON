@@ -121,26 +121,22 @@ pub struct WelcomeMessage {
     pub codec: Codec,
 }
 
-/// Clock synchronization request
-#[derive(Debug, Clone, Copy)]
+/// Clock synchronization request (sent by client)
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct SyncRequest {
-    /// Host send timestamp (nanoseconds, monotonic)
-    pub t1: u64,
-    /// Sequence number for matching request/response
-    pub sequence: u32,
+    /// Client send timestamp (nanoseconds, monotonic)
+    pub client_send_time: u64,
 }
 
-/// Clock synchronization response
-#[derive(Debug, Clone, Copy)]
+/// Clock synchronization response (sent by host)
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct SyncResponse {
-    /// Original host send timestamp
-    pub t1: u64,
-    /// Client receive timestamp
-    pub t2: u64,
-    /// Client send timestamp
-    pub t3: u64,
-    /// Sequence number
-    pub sequence: u32,
+    /// Original client send timestamp
+    pub client_send_time: u64,
+    /// Host receive timestamp
+    pub host_recv_time: u64,
+    /// Host send timestamp
+    pub host_send_time: u64,
 }
 
 /// Stream information (sent before audio data begins)
