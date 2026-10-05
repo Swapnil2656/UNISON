@@ -33,19 +33,19 @@
 ## Phase 4: Timestamped Playback
 **Goal:** Audio chunks carry host timestamps; clients schedule playback.
 
-- [ ] AudioPacket with sequence number and timestamp
-- [ ] Host timestamps chunks with monotonic clock
-- [ ] Client maps host time → local time using offset
-- [ ] Playback scheduled by timestamp, not arrival
+- [x] AudioPacket with sequence number and timestamp
+- [x] Host timestamps chunks with monotonic clock
+- [x] Client maps host time → local time using offset
+- [x] Playback scheduled by timestamp, not arrival
 
 ## Phase 5: Buffering
 **Goal:** Jitter buffer absorbs network variance.
 
-- [ ] Jitter buffer implementation
-- [ ] Configurable target latency (100–200ms)
-- [ ] Underrun/overrun detection and recovery
-- [ ] Late packet handling
-- [ ] Out-of-order packet handling
+- [x] Jitter buffer implementation
+- [x] Configurable target latency (100–200ms)
+- [x] Underrun/overrun detection and recovery
+- [x] Late packet handling
+- [x] Out-of-order packet handling
 
 ## Phase 6: Drift Correction
 **Goal:** Continuously compensate for clock drift.

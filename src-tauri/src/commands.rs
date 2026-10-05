@@ -7,6 +7,7 @@ use std::sync::{Mutex, OnceLock};
 static STOP_HOST_TX: OnceLock<Mutex<Option<std::sync::mpsc::Sender<()>>>> = OnceLock::new();
 static STOP_CLIENT_TX: OnceLock<Mutex<Option<std::sync::mpsc::Sender<()>>>> = OnceLock::new();
 static GLOBAL_SYNC: OnceLock<std::sync::Arc<tokio::sync::RwLock<syncspeaker_sync::ClockSync>>> = OnceLock::new();
+static GLOBAL_JITTER: OnceLock<std::sync::Arc<std::sync::Mutex<syncspeaker_audio::JitterBuffer>>> = OnceLock::new();
 static ACTIVE_SERVER: OnceLock<Mutex<Option<syncspeaker_network::StreamServer>>> = OnceLock::new();
 
 /// Application info returned to the frontend
@@ -215,7 +216,15 @@ pub async fn connect_client(host: String, port: Option<u16>) -> Result<String, S
         sync.reset();
     }
     
-    let jitter = std::sync::Arc::new(std::sync::Mutex::new(syncspeaker_audio::JitterBuffer::new(50, 1000, 20)));
+    let jitter = GLOBAL_JITTER.get_or_init(|| {
+        std::sync::Arc::new(std::sync::Mutex::new(syncspeaker_audio::JitterBuffer::new(50, 1000, 20)))
+    }).clone();
+    
+    // Reset jitter on new connection
+    {
+        let mut jb = jitter.lock().unwrap();
+        *jb = syncspeaker_audio::JitterBuffer::new(50, 1000, 20);
+    }
 
     // Scheduler task for Client
     let jitter_clone = jitter.clone();
@@ -345,23 +354,30 @@ pub struct SyncDiagnosticsDto {
     pub offset_ms: f64,
     pub rtt_ms: f64,
     pub drift_ms_per_sec: f64,
+    pub buffer_ms: f64,
 }
 
 #[tauri::command]
 pub async fn get_sync_diagnostics() -> Result<SyncDiagnosticsDto, String> {
-    if let Some(sync_arc) = GLOBAL_SYNC.get() {
+    let (offset_ms, rtt_ms, drift_ms_per_sec) = if let Some(sync_arc) = GLOBAL_SYNC.get() {
         let sync = sync_arc.read().await;
         let diag = sync.diagnostics();
-        Ok(SyncDiagnosticsDto {
-            offset_ms: diag.offset_ms,
-            rtt_ms: diag.rtt_ms,
-            drift_ms_per_sec: diag.drift_ms_per_sec,
-        })
+        (diag.offset_ms, diag.rtt_ms, diag.drift_ms_per_sec)
     } else {
-        Ok(SyncDiagnosticsDto {
-            offset_ms: 0.0,
-            rtt_ms: 0.0,
-            drift_ms_per_sec: 0.0,
-        })
-    }
+        (0.0, 0.0, 0.0)
+    };
+    
+    let buffer_ms = if let Some(jitter_arc) = GLOBAL_JITTER.get() {
+        let jb = jitter_arc.lock().unwrap();
+        jb.stats().level_ms
+    } else {
+        0.0
+    };
+
+    Ok(SyncDiagnosticsDto {
+        offset_ms,
+        rtt_ms,
+        drift_ms_per_sec,
+        buffer_ms,
+    })
 }

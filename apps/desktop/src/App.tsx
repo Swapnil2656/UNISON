@@ -22,6 +22,7 @@ interface SyncDiagnostics {
   offset_ms: number;
   rtt_ms: number;
   drift_ms_per_sec: number;
+  buffer_ms: number;
 }
 
 function App() {
@@ -288,7 +289,9 @@ function App() {
                 </div>
                 <div className="diag-item">
                   <span className="diag-label">Buffer</span>
-                  <span className="diag-value">— ms</span>
+                  <span className="diag-value">
+                    {syncDiag ? `${syncDiag.buffer_ms.toFixed(1)} ms` : "—"}
+                  </span>
                 </div>
               </div>
             </div>
