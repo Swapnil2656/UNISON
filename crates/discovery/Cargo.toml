@@ -1,0 +1,17 @@
+[package]
+name = "syncspeaker-discovery"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "SyncSpeaker mDNS/Bonjour service discovery"
+
+[dependencies]
+mdns-sd = { workspace = true }
+tokio = { workspace = true }
+anyhow = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+serde = { workspace = true }
+
+[dev-dependencies]

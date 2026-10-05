@@ -1,0 +1,18 @@
+[package]
+name = "syncspeaker-audio"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "SyncSpeaker audio engine - decoding, playback, and drift correction"
+
+[dependencies]
+syncspeaker-protocol = { workspace = true }
+syncspeaker-sync = { workspace = true }
+cpal = { workspace = true }
+hound = { workspace = true }
+anyhow = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]

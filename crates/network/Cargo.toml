@@ -1,0 +1,19 @@
+[package]
+name = "syncspeaker-network"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "SyncSpeaker networking - TCP server/client for audio streaming"
+
+[dependencies]
+syncspeaker-protocol = { workspace = true }
+tokio = { workspace = true }
+anyhow = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+bytes = { workspace = true }
+byteorder = { workspace = true }
+uuid = { workspace = true }
+
+[dev-dependencies]

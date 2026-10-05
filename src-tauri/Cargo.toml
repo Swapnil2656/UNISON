@@ -1,0 +1,41 @@
+[package]
+name = "syncspeaker-desktop"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "SyncSpeaker desktop application"
+
+[lib]
+name = "syncspeaker_desktop_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+tauri-plugin-opener = "2"
+tauri-plugin-dialog = "2"
+serde = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+anyhow = { workspace = true }
+uuid = { workspace = true }
+
+# Internal crates
+syncspeaker-protocol = { workspace = true }
+syncspeaker-audio = { workspace = true }
+syncspeaker-sync = { workspace = true }
+syncspeaker-network = { workspace = true }
+syncspeaker-discovery = { workspace = true }
+gethostname = "1"
+
+[profile.release]
+codegen-units = 1
+lto = true
+opt-level = 3
+panic = "abort"
+strip = true
