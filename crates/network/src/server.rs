@@ -28,6 +28,8 @@ pub struct StreamServer {
     clients: Arc<Mutex<Vec<ConnectedClient>>>,
     /// Broadcast channel for sending audio packets to all client handler tasks
     audio_tx: broadcast::Sender<Vec<u8>>,
+    /// Handle to the accept loop task, aborted on drop
+    accept_task: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
 }
 
 impl StreamServer {
@@ -37,6 +39,7 @@ impl StreamServer {
             port: port.unwrap_or(DEFAULT_PORT),
             clients: Arc::new(Mutex::new(Vec::new())),
             audio_tx,
+            accept_task: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -64,7 +67,7 @@ impl StreamServer {
     /// Start the TCP server. This spawns a background task.
     /// Returns the local address the server is bound to.
     pub async fn start(&self) -> Result<std::net::SocketAddr> {
-        let listener = TcpListener::bind(format!("[::]:{}", self.port))
+        let listener = TcpListener::bind(format!("0.0.0.0:{}", self.port))
             .await
             .with_context(|| format!("Failed to bind to port {}", self.port))?;
 
@@ -74,7 +77,7 @@ impl StreamServer {
         let clients = self.clients.clone();
         let audio_tx = self.audio_tx.clone();
 
-        tokio::spawn(async move {
+        let task = tokio::spawn(async move {
             loop {
                 match listener.accept().await {
                     Ok((stream, peer_addr)) => {
@@ -96,7 +99,21 @@ impl StreamServer {
             }
         });
 
+        // Store the task handle so it can be aborted when StreamServer is dropped
+        let mut handle_lock = self.accept_task.lock().await;
+        *handle_lock = Some(task);
+
         Ok(addr)
+    }
+}
+
+impl Drop for StreamServer {
+    fn drop(&mut self) {
+        if let Ok(mut handle_lock) = self.accept_task.try_lock() {
+            if let Some(task) = handle_lock.take() {
+                task.abort();
+            }
+        }
     }
 }
 

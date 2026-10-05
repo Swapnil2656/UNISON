@@ -167,8 +167,13 @@ pub async fn start_host(file_path: String) -> Result<String, String> {
     // Try to spawn bore for a public join code
     let mut join_code = None;
     
-    // bore prints using tracing, capture both stdout and stderr
-    if let Ok(mut child) = std::process::Command::new(format!("{}/.cargo/bin/bore", std::env::var("HOME").unwrap_or_default()))
+    let bore_path = format!("{}/.cargo/bin/bore", std::env::var("HOME").unwrap_or_default());
+    let mut bore_missing = false;
+    
+    if !std::path::Path::new(&bore_path).exists() {
+        bore_missing = true;
+        tracing::warn!("bore-cli not found at {}", bore_path);
+    } else if let Ok(mut child) = std::process::Command::new(&bore_path)
         .args(["local", &syncspeaker_network::DEFAULT_PORT.to_string(), "--to", "bore.pub"])
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
@@ -182,6 +187,7 @@ pub async fn start_host(file_path: String) -> Result<String, String> {
                 use std::io::BufRead;
                 let reader = std::io::BufReader::new(stdout);
                 for line in reader.lines().flatten() {
+                    tracing::info!("bore stdout: {}", line);
                     if let Some(idx) = line.find("listening at bore.pub:") {
                         let port_str = &line[idx + 22..];
                         let port: String = port_str.chars().filter(|c| c.is_ascii_digit()).collect();
@@ -198,6 +204,7 @@ pub async fn start_host(file_path: String) -> Result<String, String> {
                 use std::io::BufRead;
                 let reader = std::io::BufReader::new(stderr);
                 for line in reader.lines().flatten() {
+                    tracing::info!("bore stderr: {}", line);
                     if let Some(idx) = line.find("listening at bore.pub:") {
                         let port_str = &line[idx + 22..];
                         let port: String = port_str.chars().filter(|c| c.is_ascii_digit()).collect();
@@ -208,7 +215,7 @@ pub async fn start_host(file_path: String) -> Result<String, String> {
             });
         }
 
-        if let Ok(port) = rx.recv_timeout(std::time::Duration::from_secs(5)) {
+        if let Ok(port) = rx.recv_timeout(std::time::Duration::from_secs(8)) {
             join_code = Some(port);
         }
         
@@ -222,8 +229,10 @@ pub async fn start_host(file_path: String) -> Result<String, String> {
 
     let relay_msg = if let Some(code) = join_code {
         format!("Public Join Code: {}\n\nLocal IPs:\n{}", code, ips_str)
+    } else if bore_missing {
+        format!("WARNING: bore-cli is not installed on this Mac!\nRun 'cargo install bore-cli' to enable Join Codes.\n\nLocal IPs:\n{}", ips_str)
     } else {
-        format!("Local IPs:\n{}", ips_str)
+        format!("Failed to generate Join Code (timeout)\n\nLocal IPs:\n{}", ips_str)
     };
 
     Ok(format!(
