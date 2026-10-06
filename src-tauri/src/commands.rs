@@ -323,7 +323,7 @@ pub async fn connect_client(host: String, port: Option<u16>) -> Result<String, S
     
     // Reset sync on new connection
     {
-        let mut sync = sync_engine.blocking_write();
+        let mut sync = sync_engine.write().await;
         sync.reset();
     }
     
