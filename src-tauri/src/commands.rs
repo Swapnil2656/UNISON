@@ -274,7 +274,7 @@ pub fn stop_host() -> Result<String, String> {
 
 /// Connect to a host as a client
 #[tauri::command]
-pub async fn connect_client(host: String, port: Option<u16>) -> Result<String, String> {
+pub async fn connect_client(host: String, port: Option<u16>, output_device: Option<String>) -> Result<String, String> {
     let host = host.trim().to_string();
     
     // Auto-detect if user just typed the 5-digit bore.pub join code
@@ -282,8 +282,11 @@ pub async fn connect_client(host: String, port: Option<u16>) -> Result<String, S
         ("bore.pub".to_string(), host.parse::<u16>().unwrap_or(syncspeaker_network::DEFAULT_PORT))
     } else if host.contains(':') {
         let parts: Vec<&str> = host.split(':').collect();
-        let p = parts[1].parse::<u16>().unwrap_or(syncspeaker_network::DEFAULT_PORT);
+        let p = parts.get(1).and_then(|p| p.parse::<u16>().ok()).unwrap_or(syncspeaker_network::DEFAULT_PORT);
         (parts[0].to_string(), p)
+    } else if host.contains('.') && !host.contains("bore") {
+        // Direct IP without port, use default port
+        (host.clone(), port.unwrap_or(syncspeaker_network::DEFAULT_PORT))
     } else {
         (host.clone(), port.unwrap_or(syncspeaker_network::DEFAULT_PORT))
     };
@@ -302,8 +305,13 @@ pub async fn connect_client(host: String, port: Option<u16>) -> Result<String, S
     let (buffer_tx, buffer_rx) = std::sync::mpsc::channel();
     let (stop_tx, stop_rx) = std::sync::mpsc::channel();
     
+    let output_device_clone = output_device.clone();
     std::thread::spawn(move || {
-        let mut player = syncspeaker_audio::AudioPlayer::new(syncspeaker_audio::AudioConfig::default());
+        let mut player = if let Some(dev) = output_device_clone {
+            syncspeaker_audio::AudioPlayer::new_with_device(syncspeaker_audio::AudioConfig::default(), dev)
+        } else {
+            syncspeaker_audio::AudioPlayer::new(syncspeaker_audio::AudioConfig::default())
+        };
         let _ = buffer_tx.send(player.buffer());
         if let Err(e) = player.start() {
             tracing::error!("Failed to start audio: {}", e);
@@ -452,6 +460,33 @@ pub fn disconnect_client() -> Result<String, String> {
 /// Get current application status
 #[tauri::command]
 pub fn get_status() -> AppStatus {
+    // Check if we are running as Host
+    if let Some(m) = ACTIVE_SERVER.get() {
+        if let Some(server) = m.lock().unwrap().as_ref() {
+            let count = server.clients().try_lock().map(|g| g.len()).unwrap_or(0);
+            return AppStatus {
+                mode: "host".to_string(),
+                is_playing: true,
+                connected_clients: count,
+                message: "Streaming Audio".to_string(),
+            };
+        }
+    }
+
+    // Check if we are running as Client
+    if let Some(sync_arc) = GLOBAL_SYNC.get() {
+        if let Ok(sync) = sync_arc.try_read() {
+            if sync.state() != syncspeaker_sync::SyncState::Unsynchronized {
+                return AppStatus {
+                    mode: "client".to_string(),
+                    is_playing: true,
+                    connected_clients: 0,
+                    message: "Synchronized".to_string(),
+                };
+            }
+        }
+    }
+
     AppStatus {
         mode: "idle".to_string(),
         is_playing: false,

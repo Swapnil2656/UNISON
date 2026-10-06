@@ -115,6 +115,7 @@ function App() {
       const result = await invoke<string>("connect_client", {
         host: hostAddress,
         port: null,
+        outputDevice: selectedOutput,
       });
       setMode("client");
       setStatusMessage(result);
