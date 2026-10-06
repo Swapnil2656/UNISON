@@ -7,8 +7,10 @@ pub mod decoder;
 pub mod player;
 pub mod buffer;
 pub mod chunker;
+pub mod capture;
 
 pub use decoder::*;
 pub use player::*;
 pub use buffer::*;
 pub use chunker::*;
+pub use capture::*;

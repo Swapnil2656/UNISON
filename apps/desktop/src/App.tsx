@@ -25,6 +25,11 @@ interface SyncDiagnostics {
   buffer_ms: number;
 }
 
+interface AudioDevices {
+  input: string[];
+  output: string[];
+}
+
 function App() {
   const [mode, setMode] = useState<AppMode>("idle");
   const [appInfo, setAppInfo] = useState<AppInfo | null>(null);
@@ -33,18 +38,35 @@ function App() {
   const [hostAddress, setHostAddress] = useState("");
   const [statusMessage, setStatusMessage] = useState("");
   const [isLoading, setIsLoading] = useState(false);
+  
+  // Audio device selection
+  const [audioDevices, setAudioDevices] = useState<AudioDevices | null>(null);
+  const [selectedInput, setSelectedInput] = useState<string>("");
+  const [selectedOutput, setSelectedOutput] = useState<string>("");
 
   useEffect(() => {
     invoke<AppInfo>("get_app_info").then(setAppInfo);
     invoke<AppStatus>("get_status").then(setStatus);
+    
+    // Fetch available audio devices
+    invoke<AudioDevices>("list_audio_devices").then((devices) => {
+      setAudioDevices(devices);
+      // Auto-select first BlackHole device as input if available
+      const blackhole = devices.input.find(d => d.toLowerCase().includes("blackhole"));
+      if (blackhole) setSelectedInput(blackhole);
+      else if (devices.input.length > 0) setSelectedInput(devices.input[0]);
+      
+      // Auto-select first non-BlackHole device as output (for monitoring)
+      const speakers = devices.output.find(d => !d.toLowerCase().includes("blackhole"));
+      if (speakers) setSelectedOutput(speakers);
+      else if (devices.output.length > 0) setSelectedOutput(devices.output[0]);
+    });
 
     const interval = setInterval(async () => {
       try {
         const currentStatus = await invoke<AppStatus>("get_status");
         setStatus(currentStatus);
         
-        // If modeRef was needed, we can just check mode, but mode in useEffect is stale
-        // Let's just always try to fetch diagnostics. If not connected, it returns zeros.
         const diag = await invoke<SyncDiagnostics>("get_sync_diagnostics");
         setSyncDiag(diag);
       } catch (e) {
@@ -57,25 +79,12 @@ function App() {
 
   const handleStartHost = async () => {
     try {
-      const selected = await open({
-        multiple: false,
-        filters: [{
-          name: 'Audio Files',
-          extensions: ['wav']
-        }]
-      });
-      
-      if (!selected) {
-        return; // User cancelled
-      }
-      
-      const filePath = Array.isArray(selected) ? selected[0] : selected;
-      
       setIsLoading(true);
       setStatusMessage("");
       
       const result = await invoke<string>("start_host", {
-        filePath: filePath,
+        inputDevice: selectedInput || null,
+        outputDevice: selectedOutput || null,
       });
       setMode("host");
       setStatusMessage(result);
@@ -150,6 +159,42 @@ function App() {
             <p className="subtitle">
               Select how this device should participate in the network
             </p>
+
+            {/* Audio Device Selection */}
+            {audioDevices && (
+              <div className="device-selector">
+                <div className="device-row">
+                  <label>🎤 Audio Input (Capture Source):</label>
+                  <select
+                    value={selectedInput}
+                    onChange={(e) => setSelectedInput(e.target.value)}
+                  >
+                    {audioDevices.input.map((d) => (
+                      <option key={d} value={d}>
+                        {d}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div className="device-row">
+                  <label>🔊 Audio Output (Monitor/Speakers):</label>
+                  <select
+                    value={selectedOutput}
+                    onChange={(e) => setSelectedOutput(e.target.value)}
+                  >
+                    {audioDevices.output.map((d) => (
+                      <option key={d} value={d}>
+                        {d}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <p className="device-hint">
+                  Set Input to <strong>BlackHole</strong> to capture system audio.
+                  Set Output to your <strong>Speakers</strong> so you can still hear.
+                </p>
+              </div>
+            )}
 
             <div className="mode-cards">
               <button

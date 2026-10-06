@@ -24,6 +24,7 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .invoke_handler(tauri::generate_handler![
             commands::get_app_info,
+            commands::list_audio_devices,
             commands::start_host,
             commands::stop_host,
             commands::connect_client,

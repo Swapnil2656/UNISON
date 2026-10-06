@@ -10,6 +10,30 @@ use anyhow::{Context, Result};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use tracing::{info, warn, error};
 
+/// List all available audio output devices
+pub fn list_output_devices() -> Vec<String> {
+    let host = cpal::default_host();
+    host.output_devices()
+        .map(|devices| {
+            devices
+                .filter_map(|d| d.name().ok())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// List all available audio input devices
+pub fn list_input_devices() -> Vec<String> {
+    let host = cpal::default_host();
+    host.input_devices()
+        .map(|devices| {
+            devices
+                .filter_map(|d| d.name().ok())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 /// Audio output configuration
 #[derive(Debug, Clone)]
 pub struct AudioConfig {
@@ -40,16 +64,38 @@ pub struct AudioPlayer {
     config: AudioConfig,
     buffer: SharedSampleBuffer,
     volume: Arc<Mutex<f32>>,
+    /// Optional specific output device name (None = use system default)
+    device_name: Option<String>,
+    
+    // For drift correction (linear resampling)
+    last_samples: Arc<Mutex<[f32; 2]>>,
+    fractional_pos: Arc<Mutex<f32>>,
 }
 
 impl AudioPlayer {
-    /// Create a new audio player
+    /// Create a new audio player (uses system default output device)
     pub fn new(config: AudioConfig) -> Self {
         Self {
             stream: None,
             config,
             buffer: new_sample_buffer(),
             volume: Arc::new(Mutex::new(1.0)),
+            device_name: None,
+            last_samples: Arc::new(Mutex::new([0.0, 0.0])),
+            fractional_pos: Arc::new(Mutex::new(0.0)),
+        }
+    }
+
+    /// Create a new audio player that targets a specific output device by name
+    pub fn new_with_device(config: AudioConfig, device_name: String) -> Self {
+        Self {
+            stream: None,
+            config,
+            buffer: new_sample_buffer(),
+            volume: Arc::new(Mutex::new(1.0)),
+            device_name: Some(device_name),
+            last_samples: Arc::new(Mutex::new([0.0, 0.0])),
+            fractional_pos: Arc::new(Mutex::new(0.0)),
         }
     }
 
@@ -69,9 +115,17 @@ impl AudioPlayer {
     /// Open and start the audio output stream
     pub fn start(&mut self) -> Result<()> {
         let host = cpal::default_host();
-        let device = host
-            .default_output_device()
-            .context("No audio output device found")?;
+        
+        let device = if let Some(ref name) = self.device_name {
+            // Find the specific device by name
+            host.output_devices()
+                .context("Failed to enumerate output devices")?
+                .find(|d| d.name().map(|n| n == *name).unwrap_or(false))
+                .with_context(|| format!("Output device '{}' not found", name))?
+        } else {
+            host.default_output_device()
+                .context("No audio output device found")?
+        };
 
         info!("Audio output device: {}", device.name().unwrap_or_default());
 
@@ -84,15 +138,54 @@ impl AudioPlayer {
         let buffer = self.buffer.clone();
         let volume = self.volume.clone();
 
+        let fractional_pos = self.fractional_pos.clone();
+        let last_samples = self.last_samples.clone();
+        let channels = self.config.channels as usize;
+
         let stream = device
             .build_output_stream(
                 &desired_config,
                 move |data: &mut [f32], _info: &cpal::OutputCallbackInfo| {
                     let vol = volume.lock().map(|v| *v).unwrap_or(1.0);
                     let mut buf = buffer.lock().unwrap();
+                    let mut pos = fractional_pos.lock().unwrap();
+                    let mut last = last_samples.lock().unwrap();
 
-                    for sample in data.iter_mut() {
-                        *sample = buf.pop_front().unwrap_or(0.0) * vol;
+                    // Phase 6: Drift Correction
+                    // Target buffer size is around 40ms of audio (48000 * 2 channels * 0.04 = ~3840 samples)
+                    // If we have more than 3840, we are consuming too slowly (drift rate > 1.0)
+                    // If we have less, we are consuming too fast (drift rate < 1.0)
+                    let target_depth = 48000.0 * (channels as f32) * 0.04;
+                    let current_depth = buf.len() as f32;
+                    
+                    // Simple P-controller for the resample ratio
+                    let error = current_depth - target_depth;
+                    let mut resample_ratio = 1.0 + (error * 0.00001); 
+                    
+                    // Clamp ratio to prevent extreme pitch shifts (max 1% adjustment)
+                    resample_ratio = resample_ratio.clamp(0.99, 1.01);
+
+                    for chunk in data.chunks_mut(channels) {
+                        // Advance position
+                        *pos += resample_ratio;
+
+                        // Pull integer number of samples required
+                        while *pos >= 1.0 {
+                            for c in 0..channels {
+                                last[c] = buf.pop_front().unwrap_or(0.0);
+                            }
+                            *pos -= 1.0;
+                        }
+
+                        // Linear interpolation
+                        let t = *pos;
+                        for (c, sample) in chunk.iter_mut().enumerate() {
+                            // We need the 'next' sample for interpolation.
+                            // Since buf is a deque, we can just peek at it.
+                            let next_val = buf.get(c).copied().unwrap_or(0.0);
+                            let interpolated = last[c] + t * (next_val - last[c]);
+                            *sample = interpolated * vol;
+                        }
                     }
                 },
                 move |err| {

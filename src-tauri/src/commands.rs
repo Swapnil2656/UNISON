@@ -38,30 +38,25 @@ pub fn get_app_info() -> AppInfo {
     }
 }
 
-/// Start hosting (load a WAV file and begin streaming)
+/// List available audio devices (input and output)
 #[tauri::command]
-pub async fn start_host(file_path: String) -> Result<String, String> {
-    tracing::info!("Starting host with file: {}", file_path);
+pub fn list_audio_devices() -> Result<serde_json::Value, String> {
+    let input_devices = syncspeaker_audio::list_input_devices();
+    let output_devices = syncspeaker_audio::list_output_devices();
+    
+    Ok(serde_json::json!({
+        "input": input_devices,
+        "output": output_devices
+    }))
+}
 
-    // Decode WAV file
-    let audio = syncspeaker_audio::decode_wav(&file_path)
-        .map_err(|e| format!("Failed to decode audio: {}", e))?;
+/// Start hosting (capture system audio and stream it)
+#[tauri::command]
+pub async fn start_host(input_device: Option<String>, output_device: Option<String>) -> Result<String, String> {
+    tracing::info!("Starting host with LIVE system audio capture");
+    tracing::info!("Input device: {:?}, Output device: {:?}", input_device, output_device);
 
-    tracing::info!(
-        "Decoded: {:.2}s, {} Hz, {} channels, {} frames",
-        audio.duration_secs(),
-        audio.sample_rate,
-        audio.channels,
-        audio.total_frames
-    );
-
-    // Schedule playback to start in 500ms
-    let start_system_time = std::time::SystemTime::now() + std::time::Duration::from_millis(500);
-    let start_time_ns = start_system_time.duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos() as u64;
-
-    // Chunk the audio with absolute timestamps
-    let packets = syncspeaker_audio::chunk_audio(&audio, 1, start_time_ns);
-    tracing::info!("Created {} audio packets starting at {}", packets.len(), start_time_ns);
+    let audio_config = syncspeaker_audio::AudioConfig::default();
 
     // Start the network server
     let server = syncspeaker_network::StreamServer::new(None);
@@ -70,20 +65,21 @@ pub async fn start_host(file_path: String) -> Result<String, String> {
     // Store server in global state
     ACTIVE_SERVER.get_or_init(|| Mutex::new(None)).lock().unwrap().replace(server);
 
-    // Start local playback on a dedicated thread to keep it alive (cpal Stream is !Send)
+    // Set up local playback on a SPECIFIC output device (for monitoring)
     let (buffer_tx, buffer_rx) = std::sync::mpsc::channel();
     let (stop_tx, stop_rx) = std::sync::mpsc::channel();
     
-    let audio_config = syncspeaker_audio::AudioConfig {
-        sample_rate: audio.sample_rate,
-        channels: audio.channels,
-    };
-    
+    let audio_config_clone = audio_config.clone();
+    let output_device_clone = output_device.clone();
     std::thread::spawn(move || {
-        let mut player = syncspeaker_audio::AudioPlayer::new(audio_config);
+        let mut player = if let Some(dev) = output_device_clone {
+            syncspeaker_audio::AudioPlayer::new_with_device(audio_config_clone, dev)
+        } else {
+            syncspeaker_audio::AudioPlayer::new(audio_config_clone)
+        };
         let _ = buffer_tx.send(player.buffer());
         if let Err(e) = player.start() {
-            tracing::error!("Failed to start audio: {}", e);
+            tracing::error!("Failed to start audio player: {}", e);
             return;
         }
         // Block until stop is requested
@@ -96,7 +92,7 @@ pub async fn start_host(file_path: String) -> Result<String, String> {
 
     let jitter = std::sync::Arc::new(std::sync::Mutex::new(syncspeaker_audio::JitterBuffer::new(0, 5000, 20)));
 
-    // Scheduler task for Host
+    // Scheduler task for Host (playback locally)
     let jitter_clone = jitter.clone();
     let buffer_clone = buffer.clone();
     tokio::spawn(async move {
@@ -124,11 +120,29 @@ pub async fn start_host(file_path: String) -> Result<String, String> {
         }
     });
 
-    // Feed audio to local jitter buffer and broadcast to clients
-    let packets_clone = packets.clone();
+    // Start Live Audio Capture
+    let (packet_tx, packet_rx) = std::sync::mpsc::channel();
+    
+    std::thread::spawn(move || {
+        let mut capture = if let Some(dev) = input_device {
+            syncspeaker_audio::AudioCapture::new_with_device(audio_config, packet_tx, dev)
+        } else {
+            syncspeaker_audio::AudioCapture::new(audio_config, packet_tx)
+        };
+        if let Err(e) = capture.start() {
+            tracing::error!("Failed to start live capture: {}", e);
+            return;
+        }
+        // Run indefinitely (stops when host stops and channel closes)
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(1));
+        }
+    });
+
+    // Process and broadcast captured packets
     tokio::spawn(async move {
-        tracing::info!("Starting stream for selected file");
-        for packet in &packets_clone {
+        tracing::info!("Listening for live audio packets...");
+        while let Ok(packet) = packet_rx.recv() {
             // Push to local jitter buffer
             {
                 let mut jb = jitter.lock().unwrap();
@@ -138,16 +152,13 @@ pub async fn start_host(file_path: String) -> Result<String, String> {
             // Broadcast to network clients
             if let Some(m) = ACTIVE_SERVER.get() {
                 if let Some(server) = m.lock().unwrap().as_ref() {
-                    if let Err(e) = server.broadcast_audio(packet) {
+                    if let Err(e) = server.broadcast_audio(&packet) {
                         tracing::warn!("Broadcast error: {}", e);
                     }
                 }
             }
-
-            // Pace the streaming ahead of playback time
-            tokio::time::sleep(std::time::Duration::from_millis(15)).await;
         }
-        tracing::info!("Finished streaming all packets");
+        tracing::info!("Live audio broadcast stopped");
     });
 
     // Get local IPs
@@ -236,10 +247,8 @@ pub async fn start_host(file_path: String) -> Result<String, String> {
     };
 
     Ok(format!(
-        "Host started!\n{}\n\nStreaming {:.1}s of audio ({} packets)",
-        relay_msg,
-        audio.duration_secs(),
-        packets.len()
+        "Host started (Live Capture)!\n{}",
+        relay_msg
     ))
 }
 
