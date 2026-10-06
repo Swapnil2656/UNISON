@@ -129,9 +129,15 @@ impl AudioPlayer {
 
         info!("Audio output device: {}", device.name().unwrap_or_default());
 
+        let supported_config = device.default_output_config()
+            .context("Failed to get default output config")?;
+            
+        let actual_sample_rate = supported_config.sample_rate().0;
+        let actual_channels = supported_config.channels();
+        
         let desired_config = cpal::StreamConfig {
-            channels: self.config.channels,
-            sample_rate: cpal::SampleRate(self.config.sample_rate),
+            channels: actual_channels,
+            sample_rate: cpal::SampleRate(actual_sample_rate),
             buffer_size: cpal::BufferSize::Default,
         };
 
@@ -140,7 +146,13 @@ impl AudioPlayer {
 
         let fractional_pos = self.fractional_pos.clone();
         let last_samples = self.last_samples.clone();
-        let channels = self.config.channels as usize;
+        let source_sample_rate = self.config.sample_rate as f32;
+        let dest_sample_rate = actual_sample_rate as f32;
+        let source_channels = self.config.channels as usize;
+        let dest_channels = actual_channels as usize;
+        
+        // Baseline ratio to convert from source sample rate to destination sample rate
+        let baseline_ratio = source_sample_rate / dest_sample_rate;
 
         let stream = device
             .build_output_stream(
@@ -151,27 +163,23 @@ impl AudioPlayer {
                     let mut pos = fractional_pos.lock().unwrap();
                     let mut last = last_samples.lock().unwrap();
 
-                    // Phase 6: Drift Correction
-                    // Target buffer size is around 40ms of audio (48000 * 2 channels * 0.04 = ~3840 samples)
-                    // If we have more than 3840, we are consuming too slowly (drift rate > 1.0)
-                    // If we have less, we are consuming too fast (drift rate < 1.0)
-                    let target_depth = 48000.0 * (channels as f32) * 0.04;
+                    // Target buffer size is around 40ms of audio
+                    let target_depth = source_sample_rate * (source_channels as f32) * 0.04;
                     let current_depth = buf.len() as f32;
                     
-                    // Simple P-controller for the resample ratio
                     let error = current_depth - target_depth;
-                    let mut resample_ratio = 1.0 + (error * 0.00001); 
+                    let mut resample_ratio = baseline_ratio + (error * 0.00001); 
                     
-                    // Clamp ratio to prevent extreme pitch shifts (max 1% adjustment)
-                    resample_ratio = resample_ratio.clamp(0.99, 1.01);
+                    // Clamp ratio around baseline to prevent extreme pitch shifts
+                    resample_ratio = resample_ratio.clamp(baseline_ratio * 0.99, baseline_ratio * 1.01);
 
-                    for chunk in data.chunks_mut(channels) {
+                    for chunk in data.chunks_mut(dest_channels) {
                         // Advance position
                         *pos += resample_ratio;
 
                         // Pull integer number of samples required
                         while *pos >= 1.0 {
-                            for c in 0..channels {
+                            for c in 0..source_channels {
                                 last[c] = buf.pop_front().unwrap_or(0.0);
                             }
                             *pos -= 1.0;
@@ -180,10 +188,13 @@ impl AudioPlayer {
                         // Linear interpolation
                         let t = *pos;
                         for (c, sample) in chunk.iter_mut().enumerate() {
+                            // Map dest channel to source channel
+                            let src_c = c % source_channels;
+                            
                             // We need the 'next' sample for interpolation.
                             // Since buf is a deque, we can just peek at it.
-                            let next_val = buf.get(c).copied().unwrap_or(0.0);
-                            let interpolated = last[c] + t * (next_val - last[c]);
+                            let next_val = buf.get(src_c).copied().unwrap_or(0.0);
+                            let interpolated = last[src_c] + t * (next_val - last[src_c]);
                             *sample = interpolated * vol;
                         }
                     }
