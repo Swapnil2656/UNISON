@@ -121,7 +121,7 @@ pub async fn start_host(input_device: Option<String>, output_device: Option<Stri
     });
 
     // Start Live Audio Capture
-    let (packet_tx, packet_rx) = std::sync::mpsc::channel();
+    let (packet_tx, mut packet_rx) = tokio::sync::mpsc::unbounded_channel();
     
     std::thread::spawn(move || {
         let mut capture = if let Some(dev) = input_device {
@@ -142,7 +142,7 @@ pub async fn start_host(input_device: Option<String>, output_device: Option<Stri
     // Process and broadcast captured packets
     tokio::spawn(async move {
         tracing::info!("Listening for live audio packets...");
-        while let Ok(packet) = packet_rx.recv() {
+        while let Some(packet) = packet_rx.recv().await {
             // Push to local jitter buffer
             {
                 let mut jb = jitter.lock().unwrap();

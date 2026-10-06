@@ -10,14 +10,14 @@ use std::time::{SystemTime, UNIX_EPOCH};
 pub struct AudioCapture {
     stream: Option<cpal::Stream>,
     config: AudioConfig,
-    packet_tx: std::sync::mpsc::Sender<AudioPacket>,
+    packet_tx: tokio::sync::mpsc::UnboundedSender<AudioPacket>,
     /// Optional specific input device name (None = use system default)
     device_name: Option<String>,
 }
 
 impl AudioCapture {
     /// Create a new audio capture (uses system default input device)
-    pub fn new(config: AudioConfig, packet_tx: std::sync::mpsc::Sender<AudioPacket>) -> Self {
+    pub fn new(config: AudioConfig, packet_tx: tokio::sync::mpsc::UnboundedSender<AudioPacket>) -> Self {
         Self {
             stream: None,
             config,
@@ -27,7 +27,7 @@ impl AudioCapture {
     }
 
     /// Create a new audio capture targeting a specific input device by name
-    pub fn new_with_device(config: AudioConfig, packet_tx: std::sync::mpsc::Sender<AudioPacket>, device_name: String) -> Self {
+    pub fn new_with_device(config: AudioConfig, packet_tx: tokio::sync::mpsc::UnboundedSender<AudioPacket>, device_name: String) -> Self {
         Self {
             stream: None,
             config,
