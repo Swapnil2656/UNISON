@@ -1,4 +1,4 @@
-# SyncSpeaker Binary Protocol — Version 1
+# SyncSpeaker Binary Protocol — Version 2
 
 ## Overview
 
@@ -21,21 +21,50 @@ All SyncSpeaker communication uses a binary protocol over TCP. Every message beg
 | Field | Type | Description |
 |-------|------|-------------|
 | Magic | `[u8; 2]` | `0x53 0x53` ("SS" for SyncSpeaker) |
-| Version | `u8` | Protocol version (currently `1`) |
+| Version | `u8` | Protocol version (currently `2`) |
 | Type | `u8` | Message type identifier |
 | Payload Length | `u32` (little-endian) | Length of the payload in bytes |
 
 Total header size: **8 bytes**
 
+## Connecting
+
+A client finds the host by its session code (see "Finding the host" below), opens a TCP connection to port **4953**, and then:
+
+```
+    Host                        Client
+      │◄──────── TCP connect ───────│
+      │───────── Welcome ──────────►│  host speaks first
+      │◄──────── Hello (code) ──────│
+      │───────── StreamInfo ───────►│  code accepted, audio follows
+      │     or   Error (0x05) ─────►│  wrong code, connection closed
+```
+
+The host sends `Welcome` as soon as the connection is accepted. A client waits for it before sending anything, so it never introduces itself to something that is not a SyncSpeaker host. Either side gives up if the other is silent for 5 seconds.
+
+After `StreamInfo`, the host sends `AudioData` continuously and answers every `SyncRequest` with a `SyncResponse`.
+
+### Finding the host
+
+The host advertises the mDNS/Bonjour service `_syncspeaker._tcp.local.` with the instance name `SyncSpeaker-<code>` and these TXT records:
+
+| Key | Value |
+|-----|-------|
+| `code` | The session code (4–8 digits) |
+| `name` | Display name of the host computer |
+| `ver` | Protocol version |
+
+A client browses for that service type and connects to the instance whose `code` matches what the user typed. If none is found and the code is a valid port number, it tries `bore.pub:<code>`, where a host that enabled the internet option listens.
+
 ## Message Types
 
 | Type ID | Name | Direction | Description |
 |---------|------|-----------|-------------|
-| `0x01` | `Hello` | Client → Host | Initial connection handshake |
-| `0x02` | `Welcome` | Host → Client | Handshake response with stream info |
-| `0x03` | `SyncRequest` | Either → Either | Clock synchronization request |
-| `0x04` | `SyncResponse` | Either → Either | Clock synchronization response |
-| `0x10` | `StreamInfo` | Host → Client | Audio stream metadata |
+| `0x01` | `Hello` | Client → Host | Client introduction with the session code |
+| `0x02` | `Welcome` | Host → Client | Banner sent as soon as a client connects |
+| `0x03` | `SyncRequest` | Client → Host | Clock synchronization request |
+| `0x04` | `SyncResponse` | Host → Client | Clock synchronization response |
+| `0x10` | `StreamInfo` | Host → Client | Session accepted; audio stream metadata (JSON) |
 | `0x11` | `AudioData` | Host → Client | Timestamped audio chunk |
 | `0x20` | `Play` | Host → Client | Start/resume playback |
 | `0x21` | `Pause` | Host → Client | Pause playback |
@@ -51,21 +80,23 @@ Total header size: **8 bytes**
 ### Hello (0x01)
 
 ```
-┌──────────────┬──────────────┬──────────────┬──────────────┐
-│ Device ID    │ Name Length  │ Device Name  │ Platform     │
-│ 16 bytes     │ 1 byte      │ variable     │ 1 byte       │
-│ (UUID)       │             │ (UTF-8)      │              │
-└──────────────┴──────────────┴──────────────┴──────────────┘
+┌───────────┬─────────────┬─────────────┬──────────┬─────────────┬──────────────┐
+│ Device ID │ Name Length │ Device Name │ Platform │ Code Length │ Session Code │
+│ 16 bytes  │ 1 byte      │ variable    │ 1 byte   │ 1 byte      │ variable     │
+│ (UUID)    │             │ (UTF-8)     │          │             │ (ASCII)      │
+└───────────┴─────────────┴─────────────┴──────────┴─────────────┴──────────────┘
 ```
 
 Platform values: `0x01` = macOS, `0x02` = Windows, `0x03` = Linux
+
+Names longer than 255 bytes are truncated at a character boundary. The host compares the session code with its own and answers with `Error` code `0x05` if they differ.
 
 ### Welcome (0x02)
 
 ```
 ┌──────────────┬──────────────┬──────────────┬──────────────┐
 │ Session ID   │ Sample Rate  │ Channels     │ Codec        │
-│ 16 bytes     │ 4 bytes u32  │ 1 byte       │ 1 byte       │
+│ 16 bytes     │ 4 bytes u32  │ 2 bytes u16  │ 1 byte       │
 │ (UUID)       │              │              │              │
 └──────────────┴──────────────┴──────────────┴──────────────┘
 ```
@@ -75,21 +106,23 @@ Codec values: `0x01` = PCM f32, `0x02` = Opus
 ### SyncRequest (0x03)
 
 ```
-┌──────────────┬──────────────┐
-│ T1           │ Sequence     │
-│ 8 bytes u64  │ 4 bytes u32  │
-│ (nanos)      │              │
-└──────────────┴──────────────┘
+┌──────────────────┐
+│ Client Send Time │
+│ 8 bytes u64      │
+│ (nanos)          │
+└──────────────────┘
 ```
+
+All times are nanoseconds since the Unix epoch on the sender's own clock.
 
 ### SyncResponse (0x04)
 
 ```
-┌──────────────┬──────────────┬──────────────┬──────────────┐
-│ T1           │ T2           │ T3           │ Sequence     │
-│ 8 bytes u64  │ 8 bytes u64  │ 8 bytes u64  │ 4 bytes u32  │
-│ (nanos)      │ (nanos)      │ (nanos)      │              │
-└──────────────┴──────────────┴──────────────┴──────────────┘
+┌──────────────────┬──────────────────┬──────────────────┐
+│ Client Send Time │ Host Recv Time   │ Host Send Time   │
+│ 8 bytes u64      │ 8 bytes u64      │ 8 bytes u64      │
+│ (echoed)         │ (host clock)     │ (host clock)     │
+└──────────────────┴──────────────────┴──────────────────┘
 ```
 
 ### AudioData (0x11)
@@ -101,6 +134,20 @@ Codec values: `0x01` = PCM f32, `0x02` = Opus
 │              │              │ (nanos)      │              │ (f32 LE)     │
 └──────────────┴──────────────┴──────────────┴──────────────┴──────────────┘
 ```
+
+`Timestamp` is the moment, on the host's clock, at which the first sample of the chunk must be heard. The host stamps each chunk 500 ms after it was captured.
+
+### Error (0xFF)
+
+```
+┌──────────┬────────────────┬──────────────┐
+│ Code     │ Message Length │ Message      │
+│ 1 byte   │ 2 bytes u16    │ variable     │
+│          │                │ (UTF-8)      │
+└──────────┴────────────────┴──────────────┘
+```
+
+Codes: `0x01` version mismatch, `0x02` unsupported codec, `0x03` stream not found, `0x04` internal error, `0x05` wrong session code.
 
 ### Volume (0x24)
 
@@ -124,9 +171,10 @@ Codec values: `0x01` = PCM f32, `0x02` = Opus
 
 ## Versioning
 
-- Clients MUST send their protocol version in the Hello message header.
-- Hosts MUST reject clients with unsupported protocol versions by sending an Error message with code `0x01` (version mismatch).
+- Every message header carries the sender's protocol version.
+- A message with a different version is rejected by the receiver. Because the host speaks first, a client with a different version sees this on the `Welcome` banner and reports that both computers need the same app version.
 - The protocol version is incremented when breaking changes are made to message formats.
+- Version 2 added the session code to `Hello` and made the host send `Welcome` first.
 
 ## Byte Order
 
@@ -136,4 +184,4 @@ All multi-byte integers are **little-endian**.
 
 No single message payload may exceed **65536 bytes** (64 KiB). Messages exceeding this limit MUST be rejected.
 
-At 48kHz stereo f32, a 20ms audio chunk is 7680 bytes — well within this limit.
+At 48kHz stereo f32, a 20ms audio chunk is 7680 bytes of samples plus a 20-byte packet header — well within this limit.

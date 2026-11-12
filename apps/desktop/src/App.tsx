@@ -1,145 +1,167 @@
-import { useState, useEffect } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { open } from "@tauri-apps/plugin-dialog";
 import "./App.css";
 
 interface AppInfo {
   version: string;
   platform: string;
   protocol_version: number;
-}
-
-interface AppStatus {
-  mode: string;
-  is_playing: boolean;
-  connected_clients: number;
-  message: string;
-}
-
-type AppMode = "idle" | "host" | "client";
-
-interface SyncDiagnostics {
-  offset_ms: number;
-  rtt_ms: number;
-  drift_ms_per_sec: number;
-  buffer_ms: number;
+  device_name: string;
 }
 
 interface AudioDevices {
   input: string[];
   output: string[];
+  default_input: string | null;
+  default_output: string | null;
 }
 
+type RelayState =
+  | { state: "off" }
+  | { state: "connecting" }
+  | { state: "active" }
+  | { state: "failed"; reason: string };
+
+interface HostStatus {
+  code: string;
+  speakers: { name: string; address: string }[];
+  lan_addresses: string[];
+  discoverable: boolean;
+  discovery_error: string | null;
+  input_device: string;
+  output_device: string;
+  level: number;
+  silent_ms: number;
+  relay: RelayState;
+}
+
+interface ClientStatus {
+  code: string;
+  host_name: string;
+  route: string;
+  output_device: string;
+  connected: boolean;
+  sync_state: string;
+  ready: boolean;
+  offset_ms: number;
+  rtt_ms: number;
+  drift_ms_per_sec: number;
+  buffer_ms: number;
+  late_drops: number;
+  trim_ms: number;
+}
+
+interface AppStatus {
+  mode: "idle" | "starting" | "host" | "client";
+  host: HostStatus | null;
+  client: ClientStatus | null;
+}
+
+const IDLE: AppStatus = { mode: "idle", host: null, client: null };
+
+/** "48213" → "48 213", so it is easy to read out and type. */
+function spaced(code: string) {
+  const split = Math.ceil(code.length / 2);
+  return `${code.slice(0, split)} ${code.slice(split)}`;
+}
+
+const isLoopback = (name: string) => /blackhole|loopback|soundflower|vb-cable|stereo mix/i.test(name);
+
 function App() {
-  const [mode, setMode] = useState<AppMode>("idle");
   const [appInfo, setAppInfo] = useState<AppInfo | null>(null);
-  const [status, setStatus] = useState<AppStatus | null>(null);
-  const [syncDiag, setSyncDiag] = useState<SyncDiagnostics | null>(null);
-  const [hostAddress, setHostAddress] = useState("");
-  const [statusMessage, setStatusMessage] = useState("");
-  const [isLoading, setIsLoading] = useState(false);
-  
-  // Audio device selection
-  const [audioDevices, setAudioDevices] = useState<AudioDevices | null>(null);
-  const [selectedInput, setSelectedInput] = useState<string>("");
-  const [selectedOutput, setSelectedOutput] = useState<string>("");
+  const [status, setStatus] = useState<AppStatus>(IDLE);
+  const [devices, setDevices] = useState<AudioDevices | null>(null);
 
-  useEffect(() => {
-    invoke<AppInfo>("get_app_info").then(setAppInfo);
-    invoke<AppStatus>("get_status").then(setStatus);
-    
-    // Fetch available audio devices
-    invoke<AudioDevices>("list_audio_devices").then((devices) => {
-      setAudioDevices(devices);
-      // Auto-select first BlackHole device as input if available
-      const blackhole = devices.input.find(d => d.toLowerCase().includes("blackhole"));
-      if (blackhole) setSelectedInput(blackhole);
-      else if (devices.input.length > 0) setSelectedInput(devices.input[0]);
-      
-      // Auto-select first non-BlackHole device as output (for monitoring)
-      const speakers = devices.output.find(d => !d.toLowerCase().includes("blackhole"));
-      if (speakers) setSelectedOutput(speakers);
-      else if (devices.output.length > 0) setSelectedOutput(devices.output[0]);
-    });
+  const [hostCode, setHostCode] = useState("");
+  const [joinCode, setJoinCode] = useState("");
+  const [input, setInput] = useState("");
+  const [hostOutput, setHostOutput] = useState("");
+  const [joinOutput, setJoinOutput] = useState("");
+  const [internet, setInternet] = useState(false);
+  const [showOptions, setShowOptions] = useState(false);
 
-    const interval = setInterval(async () => {
-      try {
-        const currentStatus = await invoke<AppStatus>("get_status");
-        setStatus(currentStatus);
-        
-        const diag = await invoke<SyncDiagnostics>("get_sync_diagnostics");
-        setSyncDiag(diag);
-      } catch (e) {
-        console.error("Status check failed", e);
-      }
-    }, 1000);
+  const [busy, setBusy] = useState<"host" | "join" | "stop" | null>(null);
+  const [error, setError] = useState("");
 
-    return () => clearInterval(interval);
+  const refresh = useCallback(async () => {
+    try {
+      setStatus(await invoke<AppStatus>("get_status"));
+    } catch (e) {
+      console.error("Status check failed", e);
+    }
   }, []);
 
-  const handleStartHost = async () => {
+  useEffect(() => {
+    invoke<AppInfo>("get_app_info").then(setAppInfo).catch(console.error);
+
+    invoke<AudioDevices>("list_audio_devices")
+      .then((found) => {
+        setDevices(found);
+        // Capture from a loopback device if there is one: that is the system's sound.
+        setInput(found.input.find(isLoopback) ?? found.default_input ?? found.input[0] ?? "");
+        // Play through real speakers, never back into the loopback device.
+        const speakers =
+          [found.default_output, ...found.output].find((d) => d && !isLoopback(d) && !/multi-output/i.test(d)) ??
+          found.output[0] ??
+          "";
+        setHostOutput(speakers);
+        setJoinOutput(speakers);
+      })
+      .catch(console.error);
+
+    refresh();
+    const timer = setInterval(refresh, 500);
+    return () => clearInterval(timer);
+  }, [refresh]);
+
+  const run = async (kind: "host" | "join" | "stop", action: () => Promise<unknown>) => {
+    setBusy(kind);
+    setError("");
     try {
-      setIsLoading(true);
-      setStatusMessage("");
-      
-      const result = await invoke<string>("start_host", {
-        inputDevice: selectedInput || null,
-        outputDevice: selectedOutput || null,
-      });
-      setMode("host");
-      setStatusMessage(result);
+      await action();
     } catch (e) {
-      setStatusMessage(`Error: ${e}`);
+      setError(String(e));
     }
-    setIsLoading(false);
+    await refresh();
+    setBusy(null);
   };
 
-  const handleStopHost = async () => {
-    try {
-      const result = await invoke<string>("stop_host");
-      setMode("idle");
-      setStatusMessage(result);
-    } catch (e) {
-      setStatusMessage(`Error: ${e}`);
-    }
-  };
+  const startHost = () =>
+    run("host", () =>
+      invoke("start_host", {
+        code: hostCode.trim() || null,
+        inputDevice: input || null,
+        outputDevice: hostOutput || null,
+        internet,
+      }),
+    );
 
-  const handleConnect = async () => {
-    if (!hostAddress.trim()) {
-      setStatusMessage("Please enter a host address");
+  const join = () => {
+    if (!joinCode.trim()) {
+      setError("Enter the session code shown on the host computer.");
       return;
     }
-    setIsLoading(true);
-    setStatusMessage("");
-    try {
-      const result = await invoke<string>("connect_client", {
-        host: hostAddress,
-        port: null,
-        outputDevice: selectedOutput,
-      });
-      setMode("client");
-      setStatusMessage(result);
-    } catch (e) {
-      setStatusMessage(`Error: ${e}`);
-    }
-    setIsLoading(false);
+    run("join", () => invoke("join_session", { input: joinCode, outputDevice: joinOutput || null }));
   };
 
-  const handleDisconnect = async () => {
+  const stop = () => run("stop", () => invoke("stop_session"));
+
+  const setTrim = async (trimMs: number) => {
     try {
-      const result = await invoke<string>("disconnect_client");
-      setMode("idle");
-      setStatusMessage(result);
+      await invoke("set_sync_trim", { trimMs });
+      await refresh();
     } catch (e) {
-      setStatusMessage(`Error: ${e}`);
+      setError(String(e));
     }
   };
+
+  const { host, client } = status;
 
   return (
     <div className="app">
       <header className="app-header">
         <div className="logo">
-          <svg width="32" height="32" viewBox="0 0 32 32" fill="none">
+          <svg width="32" height="32" viewBox="0 0 32 32" fill="none" aria-hidden="true">
             <circle cx="16" cy="16" r="14" stroke="currentColor" strokeWidth="2" />
             <circle cx="16" cy="16" r="8" stroke="currentColor" strokeWidth="2" opacity="0.6" />
             <circle cx="16" cy="16" r="3" fill="currentColor" />
@@ -148,218 +170,305 @@ function App() {
         </div>
         {appInfo && (
           <div className="app-meta">
-            v{appInfo.version} · {appInfo.platform} · Protocol v{appInfo.protocol_version}
+            {appInfo.device_name} · v{appInfo.version} · {appInfo.platform}
           </div>
         )}
       </header>
 
       <main className="app-main">
-        {mode === "idle" && (
+        {!host && !client && (
           <div className="mode-selector">
-            <h2>Choose Mode</h2>
+            <h2>Play in sync on two computers</h2>
             <p className="subtitle">
-              Select how this device should participate in the network
+              One computer shares its sound and shows a code. Enter that code on the other computer and both
+              play together.
             </p>
 
-            {/* Audio Device Selection */}
-            {audioDevices && (
-              <div className="device-selector">
-                <div className="device-row">
-                  <label>🎤 Audio Input (Capture Source):</label>
-                  <select
-                    value={selectedInput}
-                    onChange={(e) => setSelectedInput(e.target.value)}
-                  >
-                    {audioDevices.input.map((d) => (
-                      <option key={d} value={d}>
-                        {d}
-                      </option>
-                    ))}
-                  </select>
+            <div className="mode-cards">
+              <section className="mode-card">
+                <h3>Share this computer's sound</h3>
+                <p>Start a session and get a code for the other computer.</p>
+
+                <div className="code-entry">
+                  <input
+                    type="text"
+                    inputMode="numeric"
+                    aria-label="Your own session code (optional)"
+                    placeholder="Your own code (optional)"
+                    value={hostCode}
+                    onChange={(e) => setHostCode(e.target.value)}
+                    onKeyDown={(e) => e.key === "Enter" && !busy && startHost()}
+                  />
+                  <button className="connect-btn" onClick={startHost} disabled={busy !== null}>
+                    {busy === "host" ? "Starting…" : "Start hosting"}
+                  </button>
                 </div>
-                <div className="device-row">
-                  <label>🔊 Audio Output (Monitor/Speakers):</label>
-                  <select
-                    value={selectedOutput}
-                    onChange={(e) => setSelectedOutput(e.target.value)}
-                  >
-                    {audioDevices.output.map((d) => (
-                      <option key={d} value={d}>
-                        {d}
-                      </option>
-                    ))}
-                  </select>
+
+                <button className="link-btn" onClick={() => setShowOptions(!showOptions)}>
+                  {showOptions ? "Hide options" : "Sound source and options"}
+                </button>
+
+                {showOptions && devices && (
+                  <div className="options">
+                    <label>
+                      <span>Sound to share</span>
+                      <select value={input} onChange={(e) => setInput(e.target.value)}>
+                        {devices.input.map((d) => (
+                          <option key={d} value={d}>
+                            {d}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                    <label>
+                      <span>Play here through</span>
+                      <select value={hostOutput} onChange={(e) => setHostOutput(e.target.value)}>
+                        {devices.output.map((d) => (
+                          <option key={d} value={d}>
+                            {d}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                    <label className="check">
+                      <input type="checkbox" checked={internet} onChange={(e) => setInternet(e.target.checked)} />
+                      <span>
+                        Let computers on other networks join too
+                        <small>
+                          Sends the audio through the public relay bore.pub. Leave off when both computers are
+                          on the same Wi-Fi.
+                        </small>
+                      </span>
+                    </label>
+                  </div>
+                )}
+
+                {devices && !devices.input.some(isLoopback) && (
+                  <p className="device-hint">
+                    To share everything this Mac plays (not just the microphone), install the free{" "}
+                    <strong>BlackHole</strong> audio driver and pick it as the sound to share.
+                  </p>
+                )}
+              </section>
+
+              <section className="mode-card">
+                <h3>Play on this computer</h3>
+                <p>Enter the code shown on the computer that is sharing.</p>
+
+                <div className="code-entry">
+                  <input
+                    className="code-input"
+                    type="text"
+                    inputMode="numeric"
+                    aria-label="Session code"
+                    placeholder="Session code"
+                    value={joinCode}
+                    onChange={(e) => setJoinCode(e.target.value)}
+                    onKeyDown={(e) => e.key === "Enter" && !busy && join()}
+                  />
+                  <button className="connect-btn" onClick={join} disabled={busy !== null}>
+                    {busy === "join" ? "Looking…" : "Join"}
+                  </button>
                 </div>
-                <p className="device-hint">
-                  Set Input to <strong>BlackHole</strong> to capture system audio.
-                  Set Output to your <strong>Speakers</strong> so you can still hear.
-                </p>
+
+                {devices && (
+                  <div className="options">
+                    <label>
+                      <span>Play through</span>
+                      <select value={joinOutput} onChange={(e) => setJoinOutput(e.target.value)}>
+                        {devices.output.map((d) => (
+                          <option key={d} value={d}>
+                            {d}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                  </div>
+                )}
+              </section>
+            </div>
+          </div>
+        )}
+
+        {host && (
+          <div className="active-mode">
+            <div className="mode-badge host-badge">Hosting</div>
+            <h2>Sharing this computer's sound</h2>
+
+            <div className="connection-info">
+              <h3>Session code</h3>
+              <div className="big-code">{spaced(host.code)}</div>
+              <p className="code-help">
+                On the other computer, open SyncSpeaker, type this code under “Play on this computer” and press
+                Join.
+              </p>
+            </div>
+
+            {host.silent_ms > 3000 && (
+              <div className="notice warning">
+                <strong>No sound is reaching SyncSpeaker.</strong>{" "}
+                {isLoopback(host.input_device) ? (
+                  <>
+                    Set this Mac's sound output to <strong>{host.input_device}</strong> (System Settings › Sound ›
+                    Output), then play something. You will hear it here through {host.output_device}.
+                  </>
+                ) : (
+                  <>Nothing is coming from {host.input_device}. Play something, or pick another sound source.</>
+                )}
               </div>
             )}
 
-            <div className="mode-cards">
-              <button
-                className="mode-card"
-                onClick={handleStartHost}
-                disabled={isLoading}
-              >
-                <div className="mode-icon host-icon">
-                  <svg width="48" height="48" viewBox="0 0 48 48" fill="none">
-                    <rect x="8" y="8" width="32" height="24" rx="3" stroke="currentColor" strokeWidth="2" />
-                    <line x1="24" y1="32" x2="24" y2="38" stroke="currentColor" strokeWidth="2" />
-                    <line x1="16" y1="38" x2="32" y2="38" stroke="currentColor" strokeWidth="2" />
-                    <circle cx="24" cy="20" r="4" stroke="currentColor" strokeWidth="2" />
-                    <path d="M18 26 C18 22, 30 22, 30 26" stroke="currentColor" strokeWidth="1.5" opacity="0.5" />
-                  </svg>
-                </div>
-                <h3>Host</h3>
-                <p>Stream audio to other devices</p>
-              </button>
-
-              <div className="mode-divider">
-                <span>or</span>
+            {!host.discoverable && (
+              <div className="notice warning">
+                <strong>The code cannot be found automatically on this network.</strong> On the other computer type{" "}
+                <code>
+                  {host.code}@{host.lan_addresses[0] ?? "this computer's IP address"}
+                </code>{" "}
+                instead. {host.discovery_error}
               </div>
-
-              <div className="mode-card client-card">
-                <div className="mode-icon client-icon">
-                  <svg width="48" height="48" viewBox="0 0 48 48" fill="none">
-                    <rect x="12" y="6" width="24" height="36" rx="3" stroke="currentColor" strokeWidth="2" />
-                    <circle cx="24" cy="36" r="2" stroke="currentColor" strokeWidth="1.5" />
-                    <path d="M20 20 L24 16 L28 20" stroke="currentColor" strokeWidth="2" />
-                    <line x1="24" y1="16" x2="24" y2="28" stroke="currentColor" strokeWidth="2" />
-                  </svg>
-                </div>
-                <h3>Client</h3>
-                <p>Receive and play synchronized audio</p>
-                <div className="client-connect">
-                  <input
-                    type="text"
-                    placeholder="Join Code or Host IP (e.g. 12345)"
-                    value={hostAddress}
-                    onChange={(e) => setHostAddress(e.target.value)}
-                    onKeyDown={(e) => e.key === "Enter" && handleConnect()}
-                  />
-                  <button
-                    onClick={handleConnect}
-                    disabled={isLoading}
-                    className="connect-btn"
-                  >
-                    {isLoading ? "Connecting..." : "Connect"}
-                  </button>
-                </div>
-              </div>
-            </div>
-          </div>
-        )}
-
-        {mode === "host" && (
-          <div className="active-mode">
-            <div className="mode-badge host-badge">HOST</div>
-            <h2>Streaming Audio</h2>
+            )}
 
             <div className="status-panel">
               <div className="status-row">
-                <span className="status-label">Status</span>
-                <span className="status-value active">Active</span>
+                <span className="status-label">Speakers joined</span>
+                <span className={`status-value ${host.speakers.length ? "active" : ""}`}>
+                  {host.speakers.length
+                    ? host.speakers.map((s) => s.name).join(", ")
+                    : "Waiting for the other computer…"}
+                </span>
               </div>
               <div className="status-row">
-                <span className="status-label">Connected Speakers</span>
-                <span className="status-value">{status?.connected_clients ?? 0}</span>
+                <span className="status-label">Sound from {host.input_device}</span>
+                <span
+                  className="meter"
+                  role="meter"
+                  aria-label="Capture level"
+                  aria-valuemin={0}
+                  aria-valuemax={1}
+                  aria-valuenow={host.level}
+                >
+                  <span style={{ width: `${Math.min(100, Math.sqrt(host.level) * 100)}%` }} />
+                </span>
               </div>
-            </div>
-
-            <div className="connection-info">
-              <h3>Connection Info</h3>
-              <pre className="connection-code">{statusMessage.replace("Host started!\n", "").replace(/Streaming.*\)/s, "").trim()}</pre>
-            </div>
-
-            <div className="diagnostics">
-              <h3>Diagnostics</h3>
-              <div className="diag-grid">
-                <div className="diag-item">
-                  <span className="diag-label">Mode</span>
-                  <span className="diag-value">Host</span>
-                </div>
-                <div className="diag-item">
-                  <span className="diag-label">Sample Rate</span>
-                  <span className="diag-value">48000 Hz</span>
-                </div>
-                <div className="diag-item">
-                  <span className="diag-label">Channels</span>
-                  <span className="diag-value">2 (Stereo)</span>
-                </div>
-                <div className="diag-item">
-                  <span className="diag-label">Codec</span>
-                  <span className="diag-value">PCM f32</span>
-                </div>
+              <div className="status-row">
+                <span className="status-label">Playing here through</span>
+                <span className="status-value">{host.output_device}</span>
               </div>
+              {host.relay.state !== "off" && (
+                <div className="status-row">
+                  <span className="status-label">Other networks</span>
+                  <span className={`status-value ${host.relay.state === "active" ? "active" : ""}`}>
+                    {host.relay.state === "active" && "Same code works over the internet"}
+                    {host.relay.state === "connecting" && "Connecting to relay…"}
+                    {host.relay.state === "failed" && `Relay unavailable: ${host.relay.reason}`}
+                  </span>
+                </div>
+              )}
+              {host.discoverable && host.lan_addresses.length > 0 && (
+                <div className="status-row">
+                  <span className="status-label">If the code is not found</span>
+                  <span className="status-value">
+                    {host.code}@{host.lan_addresses[0]}
+                  </span>
+                </div>
+              )}
             </div>
 
-            <button className="stop-btn" onClick={handleStopHost}>
-              Stop Hosting
+            <button className="stop-btn" onClick={stop} disabled={busy !== null}>
+              {busy === "stop" ? "Stopping…" : "Stop hosting"}
             </button>
           </div>
         )}
 
-        {mode === "client" && (
+        {client && (
           <div className="active-mode">
-            <div className="mode-badge client-badge">CLIENT</div>
-            <h2>Receiving Audio</h2>
+            <div className="mode-badge client-badge">Speaker</div>
+            <h2>Playing sound from {client.host_name}</h2>
+
+            {!client.connected && (
+              <div className="notice error">
+                <strong>The host stopped or the connection was lost.</strong> Leave and join again once the host
+                is back.
+              </div>
+            )}
 
             <div className="status-panel">
               <div className="status-row">
-                <span className="status-label">Connected to</span>
-                <span className="status-value">{hostAddress}</span>
+                <span className="status-label">Status</span>
+                <span className={`status-value ${client.ready ? "active" : ""}`}>
+                  {!client.connected ? "Disconnected" : client.ready ? "In sync" : "Matching clocks…"}
+                </span>
               </div>
               <div className="status-row">
-                <span className="status-label">Status</span>
-                <span className="status-value active">Synchronized</span>
+                <span className="status-label">Session code</span>
+                <span className="status-value">{spaced(client.code)}</span>
               </div>
+              <div className="status-row">
+                <span className="status-label">Connected over</span>
+                <span className="status-value">{client.route}</span>
+              </div>
+              <div className="status-row">
+                <span className="status-label">Playing through</span>
+                <span className="status-value">{client.output_device}</span>
+              </div>
+            </div>
+
+            <div className="trim">
+              <label htmlFor="trim">
+                Fine-tune timing
+                <span className="status-value">
+                  {client.trim_ms === 0
+                    ? "no adjustment"
+                    : `${Math.abs(client.trim_ms)} ms ${client.trim_ms > 0 ? "later" : "earlier"}`}
+                </span>
+              </label>
+              <input
+                id="trim"
+                type="range"
+                min={-250}
+                max={250}
+                step={5}
+                value={client.trim_ms}
+                onChange={(e) => setTrim(Number(e.target.value))}
+                onDoubleClick={() => setTrim(0)}
+              />
+              <p className="device-hint">
+                If this computer sounds like an echo of the other, slide until the two blend into one. Speakers
+                that add their own delay (Bluetooth, TVs) usually need “earlier”. Double-click to reset.
+              </p>
             </div>
 
             <div className="diagnostics">
-              <h3>Sync Diagnostics</h3>
+              <h3>Sync details</h3>
               <div className="diag-grid">
                 <div className="diag-item">
-                  <span className="diag-label">Clock Offset</span>
-                  <span className="diag-value">
-                    {syncDiag ? `${syncDiag.offset_ms.toFixed(2)} ms` : "—"}
-                  </span>
+                  <span className="diag-label">Clock difference</span>
+                  <span className="diag-value">{client.offset_ms.toFixed(2)} ms</span>
                 </div>
                 <div className="diag-item">
-                  <span className="diag-label">RTT</span>
-                  <span className="diag-value">
-                    {syncDiag ? `${syncDiag.rtt_ms.toFixed(2)} ms` : "—"}
-                  </span>
+                  <span className="diag-label">Network round trip</span>
+                  <span className="diag-value">{client.rtt_ms.toFixed(2)} ms</span>
                 </div>
                 <div className="diag-item">
-                  <span className="diag-label">Drift</span>
-                  <span className="diag-value">
-                    {syncDiag ? `${syncDiag.drift_ms_per_sec.toFixed(3)} ms/s` : "—"}
-                  </span>
+                  <span className="diag-label">Buffered</span>
+                  <span className="diag-value">{client.buffer_ms.toFixed(0)} ms</span>
                 </div>
                 <div className="diag-item">
-                  <span className="diag-label">Buffer</span>
-                  <span className="diag-value">
-                    {syncDiag ? `${syncDiag.buffer_ms.toFixed(1)} ms` : "—"}
-                  </span>
+                  <span className="diag-label">Late packets skipped</span>
+                  <span className="diag-value">{client.late_drops}</span>
                 </div>
               </div>
             </div>
 
-            <button className="stop-btn" onClick={handleDisconnect}>
-              Disconnect
+            <button className="stop-btn" onClick={stop} disabled={busy !== null}>
+              {busy === "stop" ? "Leaving…" : "Leave session"}
             </button>
           </div>
         )}
 
-        {statusMessage && (
-          <div
-            className={`status-message ${
-              statusMessage.startsWith("Error") ? "error" : "success"
-            }`}
-          >
-            {statusMessage}
+        {error && (
+          <div className="status-message error" role="alert">
+            {error}
           </div>
         )}
       </main>

@@ -3,7 +3,7 @@
 //! Splits decoded PCM audio into fixed-size timestamped chunks
 //! suitable for network streaming.
 
-use syncspeaker_protocol::{AudioPacket, FRAMES_PER_CHUNK, SAMPLES_PER_CHUNK};
+use syncspeaker_protocol::{AudioPacket, FRAMES_PER_CHUNK};
 use crate::DecodedAudio;
 
 /// Split decoded audio into timestamped chunks
@@ -55,6 +55,7 @@ pub fn chunk_audio(audio: &DecodedAudio, stream_id: u32, start_time_ns: u64) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use syncspeaker_protocol::SAMPLES_PER_CHUNK;
 
     #[test]
     fn test_chunk_exact() {

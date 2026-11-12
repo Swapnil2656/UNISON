@@ -7,6 +7,7 @@ members = [
     "crates/sync",
     "crates/network",
     "crates/discovery",
+    "crates/engine",
 ]
 
 [workspace.package]
@@ -52,3 +53,11 @@ syncspeaker-audio = { path = "crates/audio" }
 syncspeaker-sync = { path = "crates/sync" }
 syncspeaker-network = { path = "crates/network" }
 syncspeaker-discovery = { path = "crates/discovery" }
+syncspeaker-engine = { path = "crates/engine" }
+
+[profile.release]
+codegen-units = 1
+lto = true
+opt-level = 3
+panic = "abort"
+strip = true

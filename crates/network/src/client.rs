@@ -1,29 +1,71 @@
 //! TCP client for receiving SyncSpeaker audio streams
 
-use tokio::net::TcpStream;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use anyhow::{Context, Result};
-use tracing::{info, warn, debug};
-use syncspeaker_protocol::{self as proto, Message};
+use std::time::Duration;
 
-/// Client connection state
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ConnectionState {
-    Disconnected,
-    Connecting,
-    Connected,
-    Streaming,
-    Error(String),
+use syncspeaker_protocol::{self as proto, Message, ProtocolError};
+use thiserror::Error;
+use tokio::io::AsyncWriteExt;
+use tokio::net::TcpStream;
+use tokio::sync::mpsc;
+use tracing::{info, warn};
+
+use crate::{read_message, FrameReader, HANDSHAKE_TIMEOUT};
+
+/// How long to wait for the TCP connection itself
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Why a connection attempt failed
+#[derive(Debug, Error)]
+pub enum ConnectError {
+    /// Nothing answered at that address
+    #[error("could not reach {0}")]
+    Unreachable(String),
+    /// Something answered, but it is not a SyncSpeaker host
+    #[error("{0} is not a SyncSpeaker host")]
+    NotSyncSpeaker(String),
+    /// The other computer runs an incompatible version of the app
+    #[error("the host runs a different SyncSpeaker version (protocol v{0}); update both computers to the same version")]
+    VersionMismatch(u8),
+    /// The host refused us, e.g. because the session code is wrong
+    #[error("{0}")]
+    Rejected(String),
+    #[error("connection lost during handshake: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("protocol error: {0}")]
+    Protocol(ProtocolError),
 }
 
-/// Callback for received messages
-pub type MessageCallback = Box<dyn Fn(Message) + Send + 'static>;
+impl ConnectError {
+    /// True if trying another address for the same host could still succeed.
+    pub fn should_try_next_address(&self) -> bool {
+        matches!(self, Self::Unreachable(_) | Self::NotSyncSpeaker(_) | Self::Io(_))
+    }
+}
+
+/// A message from the host together with the local time it arrived
+#[derive(Debug)]
+pub struct Received {
+    pub message: Message,
+    /// `proto::now_ns()` taken as soon as the bytes came off the socket
+    pub received_at_ns: u64,
+}
+
+/// An established connection to a host.
+///
+/// Dropping both channels closes the connection.
+pub struct Connection {
+    /// Messages from the host. Yields `None` once the host is gone.
+    pub incoming: mpsc::Receiver<Received>,
+    /// Messages to the host
+    pub outgoing: mpsc::Sender<Message>,
+    /// Stream parameters announced by the host
+    pub stream: proto::StreamInfo,
+}
 
 /// Stream client that connects to a SyncSpeaker host
 pub struct StreamClient {
     device_id: uuid::Uuid,
     device_name: String,
-    state: ConnectionState,
 }
 
 impl StreamClient {
@@ -31,139 +73,140 @@ impl StreamClient {
         Self {
             device_id: uuid::Uuid::new_v4(),
             device_name,
-            state: ConnectionState::Disconnected,
         }
-    }
-
-    /// Connect to a host and start receiving audio.
-    /// Returns a channel receiver for incoming messages.
-    pub async fn connect(
-        &mut self,
-        host: &str,
-        port: u16,
-    ) -> Result<(tokio::sync::mpsc::Receiver<Message>, tokio::sync::mpsc::Sender<Message>)> {
-        self.state = ConnectionState::Connecting;
-        info!("Connecting to {}:{}", host, port);
-
-        let mut stream = TcpStream::connect(format!("{}:{}", host, port))
-            .await
-            .with_context(|| format!("Failed to connect to {}:{}", host, port))?;
-            
-        stream.set_nodelay(true)?;
-
-        // Send Hello
-        let hello = Message::Hello(proto::HelloMessage {
-            device_id: self.device_id,
-            device_name: self.device_name.clone(),
-            platform: proto::Platform::current(),
-        });
-        let hello_bytes = proto::encode(&hello)?;
-        stream.write_all(&hello_bytes).await?;
-
-        // Read Welcome
-        let mut header_buf = [0u8; proto::HEADER_SIZE];
-        stream.read_exact(&mut header_buf).await?;
-        let payload_len =
-            u32::from_le_bytes([header_buf[4], header_buf[5], header_buf[6], header_buf[7]])
-                as usize;
-        let mut payload_buf = vec![0u8; payload_len];
-        stream.read_exact(&mut payload_buf).await?;
-
-        let mut full_msg = Vec::with_capacity(proto::HEADER_SIZE + payload_len);
-        full_msg.extend_from_slice(&header_buf);
-        full_msg.extend_from_slice(&payload_buf);
-
-        let (msg, _) = proto::decode(&full_msg)?;
-        match &msg {
-            Message::Welcome(welcome) => {
-                info!(
-                    "Connected to host. Session: {}, {} Hz, {} ch, {:?}",
-                    welcome.session_id,
-                    welcome.sample_rate,
-                    welcome.channels,
-                    welcome.codec
-                );
-            }
-            _ => {
-                anyhow::bail!("Expected Welcome message, got {:?}", msg.msg_type());
-            }
-        }
-
-        self.state = ConnectionState::Connected;
-
-        let (mut read_half, mut write_half) = stream.into_split();
-
-        // Create message channels
-        let (rx_tx, rx_rx) = tokio::sync::mpsc::channel(512); // From server to UI
-        let (tx_tx, mut tx_rx) = tokio::sync::mpsc::channel::<Message>(512); // From UI to server
-
-        // Spawn writer task
-        tokio::spawn(async move {
-            while let Some(msg) = tx_rx.recv().await {
-                if let Ok(bytes) = proto::encode(&msg) {
-                    if write_half.write_all(&bytes).await.is_err() {
-                        break;
-                    }
-                }
-            }
-        });
-
-        // Spawn reader task
-        tokio::spawn(async move {
-            let mut read_buf = vec![0u8; 65536 + proto::HEADER_SIZE];
-            let mut partial = Vec::new();
-
-            loop {
-                match read_half.read(&mut read_buf).await {
-                    Ok(0) => {
-                        info!("Host disconnected");
-                        break;
-                    }
-                    Ok(n) => {
-                        partial.extend_from_slice(&read_buf[..n]);
-
-                        // Try to decode all complete messages in the buffer
-                        loop {
-                            if partial.len() < proto::HEADER_SIZE {
-                                break;
-                            }
-
-                            match proto::decode(&partial) {
-                                Ok((msg, consumed)) => {
-                                    debug!("Received {:?}", msg.msg_type());
-                                    if rx_tx.send(msg).await.is_err() {
-                                        return; // receiver dropped
-                                    }
-                                    partial.drain(..consumed);
-                                }
-                                Err(proto::ProtocolError::IncompleteMessage { .. }) => {
-                                    break; // need more data
-                                }
-                                Err(e) => {
-                                    warn!("Protocol decode error: {}. Dropping partial buffer.", e);
-                                    partial.clear();
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                    Err(e) => {
-                        warn!("Read error: {}", e);
-                        break;
-                    }
-                }
-            }
-        });
-
-        self.state = ConnectionState::Streaming;
-        Ok((rx_rx, tx_tx))
-    }
-
-    pub fn state(&self) -> &ConnectionState {
-        &self.state
     }
 
     pub fn device_id(&self) -> uuid::Uuid {
         self.device_id
+    }
+
+    /// Connect to a host, present the session code, and start receiving.
+    pub async fn connect(
+        &self,
+        host: &str,
+        port: u16,
+        join_code: &str,
+    ) -> Result<Connection, ConnectError> {
+        let target = format!("{host}:{port}");
+        info!("Connecting to {}", target);
+
+        let mut stream =
+            match tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect((host, port))).await {
+                Ok(Ok(stream)) => stream,
+                Ok(Err(e)) => return Err(ConnectError::Unreachable(format!("{target} ({e})"))),
+                Err(_) => return Err(ConnectError::Unreachable(format!("{target} (timed out)"))),
+            };
+        let _ = stream.set_nodelay(true);
+
+        // The host speaks first. Wait for its banner before sending anything
+        // about this computer, in case the address belongs to something else.
+        match tokio::time::timeout(HANDSHAKE_TIMEOUT, read_message(&mut stream)).await {
+            Ok(Ok(Message::Welcome(welcome))) => {
+                info!(
+                    "Reached SyncSpeaker host: {} Hz, {} ch, {:?}",
+                    welcome.sample_rate, welcome.channels, welcome.codec
+                );
+            }
+            Ok(Err(ProtocolError::UnsupportedVersion(v))) => {
+                return Err(ConnectError::VersionMismatch(v))
+            }
+            Ok(Ok(_)) | Ok(Err(_)) | Err(_) => return Err(ConnectError::NotSyncSpeaker(target)),
+        }
+
+        let hello = Message::Hello(proto::HelloMessage {
+            device_id: self.device_id,
+            device_name: self.device_name.clone(),
+            platform: proto::Platform::current(),
+            join_code: join_code.to_string(),
+        });
+        stream
+            .write_all(&proto::encode(&hello).map_err(ConnectError::Protocol)?)
+            .await?;
+
+        let stream_info = match tokio::time::timeout(HANDSHAKE_TIMEOUT, read_message(&mut stream))
+            .await
+        {
+            Ok(Ok(Message::StreamInfo(info))) => info,
+            Ok(Ok(Message::Error(e))) => return Err(ConnectError::Rejected(e.message)),
+            Ok(Ok(other)) => {
+                return Err(ConnectError::Protocol(ProtocolError::InvalidPayload(format!(
+                    "unexpected {:?} during handshake",
+                    other.msg_type()
+                ))))
+            }
+            Ok(Err(ProtocolError::Io(e))) => return Err(ConnectError::Io(e)),
+            Ok(Err(e)) => return Err(ConnectError::Protocol(e)),
+            Err(_) => {
+                return Err(ConnectError::Io(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "host did not answer",
+                )))
+            }
+        };
+
+        let (mut read_half, mut write_half) = stream.into_split();
+        let (incoming_tx, incoming_rx) = mpsc::channel::<Received>(512);
+        let (outgoing_tx, mut outgoing_rx) = mpsc::channel::<Message>(64);
+
+        // Writer: ends (and closes our side) when the sender is dropped.
+        tokio::spawn(async move {
+            while let Some(msg) = outgoing_rx.recv().await {
+                match proto::encode(&msg) {
+                    Ok(bytes) => {
+                        if write_half.write_all(&bytes).await.is_err() {
+                            break;
+                        }
+                    }
+                    Err(e) => warn!("Could not encode outgoing message: {}", e),
+                }
+            }
+            let _ = write_half.shutdown().await;
+        });
+
+        // Reader: ends when the host goes away or the receiver is dropped.
+        tokio::spawn(async move {
+            let mut frames = FrameReader::new();
+            loop {
+                tokio::select! {
+                    _ = incoming_tx.closed() => return,
+                    more = frames.fill(&mut read_half) => match more {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            info!("Host closed the connection");
+                            return;
+                        }
+                        Err(e) => {
+                            warn!("Connection to host lost: {}", e);
+                            return;
+                        }
+                    },
+                }
+
+                let received_at_ns = proto::now_ns();
+                loop {
+                    match frames.next_message() {
+                        Ok(Some(message)) => {
+                            let received = Received { message, received_at_ns };
+                            if incoming_tx.send(received).await.is_err() {
+                                return; // receiver dropped
+                            }
+                        }
+                        Ok(None) => break, // need more bytes
+                        Err(e) => {
+                            // The byte stream cannot be re-synchronized after
+                            // a framing error, so give up on the connection.
+                            warn!("Protocol error from host: {}", e);
+                            return;
+                        }
+                    }
+                }
+            }
+        });
+
+        Ok(Connection {
+            incoming: incoming_rx,
+            outgoing: outgoing_tx,
+            stream: stream_info,
+        })
     }
 }

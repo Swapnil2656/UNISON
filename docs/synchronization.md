@@ -9,15 +9,17 @@ Every computer has its own clock. Even if two computers are set to the same time
 SyncSpeaker uses a protocol similar to NTP's basic algorithm:
 
 ```
-    Host                    Client
+    Client                   Host
       │                       │
-      │──── SyncRequest ─────►│  T1 = host send time
-      │                       │  T2 = client receive time
+      │──── SyncRequest ─────►│  T1 = client send time    (client clock)
+      │                       │  T2 = host receive time   (host clock)
       │                       │
-      │◄─── SyncResponse ────│  T3 = client send time
+      │◄─── SyncResponse ─────│  T3 = host send time      (host clock)
       │                       │
-      T4 = host receive time  │
+      T4 = client receive time   (client clock)
 ```
+
+The client starts every exchange, so each client measures its own offset and the host keeps no per-client state.
 
 ### Calculations
 
@@ -29,7 +31,13 @@ Clock Offset:
   offset = ((T2 - T1) + (T3 - T4)) / 2
 ```
 
-The offset represents how far the client's clock is ahead of (positive) or behind (negative) the host's clock.
+The offset is **host clock minus client clock**: positive means the host's clock is ahead. A chunk stamped `T` on the host's clock is therefore due at
+
+```
+local_time = T - offset
+```
+
+on the client. (Getting this sign wrong does not cancel out: it doubles the error, so two clocks 40 ms apart play 80 ms apart.)
 
 ## Filtering
 
@@ -63,34 +71,23 @@ drift_rate = Δoffset / Δtime   (ms/s)
 
 Measured over a sliding window of recent offset values. Typical drift rates are 0.01–0.1 ms/s.
 
-## Drift Correction
+## Playout
 
-When drift is detected, the client adjusts its playback rate:
+Every device — the host included — runs the same two steps:
 
-### Sample-Level Correction
-At 48kHz, one sample = ~0.02ms. To correct drift:
-- **Positive drift** (client clock running fast): periodically duplicate a sample
-- **Negative drift** (client clock running slow): periodically drop a sample
+1. **Release on time.** A scheduler checks every 2 ms for chunks whose timestamp has come due on the local clock and hands them to the player. A chunk that is already more than 60 ms late is discarded: playing it would leave that device permanently behind the others.
+2. **Hold the level.** The player keeps 40 ms of audio queued and resamples by up to ±1% to hold that level. The sound card's clock and the stream's clock never run at exactly the same rate; this is what absorbs the difference, and it is the drift correction.
 
-The correction interval is:
+Because audio enters the queue on schedule and the queue is held at a fixed depth, it leaves the speaker a fixed time after its timestamp, on every device.
 
-```
-correction_interval = 1 / (drift_rate * sample_rate / 1000)
-```
-
-For a drift of 0.05 ms/s at 48kHz:
-```
-correction_interval = 1 / (0.05 * 48 / 1000) = 1 / 0.0024 = 416 samples
-```
-
-So every 416 samples (~8.7ms), one sample is added or removed. This is inaudible.
+What this cannot see is delay added after the sound card: Bluetooth speakers and TVs add tens to hundreds of milliseconds. Each client has a manual timing adjustment (±250 ms) for that.
 
 ## Synchronization States
 
 | State | Condition | Action |
 |-------|-----------|--------|
-| `Unsynchronized` | No measurements yet | Do not play audio |
-| `Synchronizing` | < 5 valid measurements | Buffer audio, do not play |
+| `Unsynchronized` | No measurements yet | Buffer audio, do not play |
+| `Synchronizing` | < 5 measurements | Buffer audio, do not play |
 | `Synchronized` | ≥ 5 valid measurements, offset stable | Play audio |
 | `Drifting` | Drift rate > 0.5 ms/s | Increase correction rate |
 | `Lost` | No sync response for > 5 seconds | Pause playback, retry |
@@ -106,4 +103,4 @@ So every 416 samples (~8.7ms), one sample is added or removed. This is inaudible
 
 ## Precision Target
 
-SyncSpeaker targets synchronization accuracy of **< 1ms** under normal LAN conditions. The diagnostic screen displays real-time offset, RTT, and drift measurements.
+The end-to-end test (`crates/engine/tests/sync.rs`) runs a host and a client whose clocks differ by up to several seconds over a local connection and checks that both release every chunk within a few milliseconds of its timestamp and of each other. On real hardware, add the difference in output latency between the two sound devices, which is what the manual adjustment is for.

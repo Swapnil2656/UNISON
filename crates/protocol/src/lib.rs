@@ -12,7 +12,7 @@ pub use codec::*;
 pub use error::*;
 
 /// Protocol version
-pub const PROTOCOL_VERSION: u8 = 1;
+pub const PROTOCOL_VERSION: u8 = 2;
 
 /// Magic bytes: "SS" (SyncSpeaker)
 pub const MAGIC: [u8; 2] = [0x53, 0x53];
@@ -37,3 +37,22 @@ pub const FRAMES_PER_CHUNK: usize = 960;
 
 /// Samples per chunk (frames * channels)
 pub const SAMPLES_PER_CHUNK: usize = FRAMES_PER_CHUNK * DEFAULT_CHANNELS as usize;
+
+/// How far in the future (on the host clock) captured audio is scheduled to play.
+/// This is the budget for network transit plus jitter buffering; every device,
+/// including the host's own monitor output, plays a chunk this long after capture.
+pub const PLAYOUT_DELAY_MS: u64 = 500;
+
+/// Duration of one audio chunk in nanoseconds
+pub const CHUNK_DURATION_NS: u64 = CHUNK_DURATION_MS as u64 * 1_000_000;
+
+/// Current wall-clock time in nanoseconds since the Unix epoch.
+///
+/// Every timestamp on the wire (audio playback times, clock sync exchanges)
+/// is read from this one clock so they can be compared with each other.
+pub fn now_ns() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0)
+}

@@ -1,34 +1,36 @@
 # Development Roadmap
 
-## Phase 1: Two-Mac WAV Playback ← CURRENT
-**Goal:** MacBook A streams a WAV file to MacBook B over TCP. Both play audio.
+## Phase 1: Two-Mac Playback ← CURRENT
+**Goal:** MacBook A streams its sound to MacBook B over TCP. Both play audio.
 
-- [ ] Project structure (Tauri + React + Rust crates)
-- [ ] WAV file decoder in Rust
-- [ ] PCM audio output via `cpal` on macOS
-- [ ] TCP server (host) streaming raw PCM
-- [ ] TCP client (receiver) playing received PCM
-- [ ] Verify: audio plays on both machines
+- [x] Project structure (Tauri + React + Rust crates)
+- [x] WAV file decoder in Rust (not yet exposed in the app)
+- [x] Live capture from an input device (system audio via BlackHole)
+- [x] PCM audio output via `cpal` on macOS
+- [x] TCP server (host) streaming raw PCM
+- [x] TCP client (receiver) playing received PCM
+- [x] Pairing by session code
+- [ ] Verify by ear and by measurement: audio plays in sync on two physical machines
 
-**Success criteria:** Two MacBooks play the same WAV file via network streaming.
+**Success criteria:** Two MacBooks play the same audio via network streaming with no audible echo.
 
 ## Phase 2: Multiple Clients
 **Goal:** One host streams to 2+ clients simultaneously.
 
-- [ ] Client manager in host
-- [ ] Fan-out TCP connections
-- [ ] Client connect/disconnect handling
+- [x] Client manager in host
+- [x] Fan-out TCP connections
+- [x] Client connect/disconnect handling
 - [ ] Verify with 3+ machines
 
 ## Phase 3: Clock Synchronization
 **Goal:** Establish accurate clock offset between host and each client.
 
-- [ ] Four-timestamp exchange protocol
-- [ ] RTT and offset calculation
-- [ ] Sliding window + outlier rejection
-- [ ] EMA smoothing
-- [ ] Sync state machine
-- [ ] Diagnostic output of offset/RTT/drift
+- [x] Four-timestamp exchange protocol
+- [x] RTT and offset calculation
+- [x] Sliding window + outlier rejection
+- [x] EMA smoothing
+- [x] Sync state machine
+- [x] Diagnostic output of offset/RTT/drift
 
 ## Phase 4: Timestamped Playback
 **Goal:** Audio chunks carry host timestamps; clients schedule playback.
@@ -50,28 +52,28 @@
 ## Phase 6: Drift Correction
 **Goal:** Continuously compensate for clock drift.
 
-- [ ] Drift rate estimation
-- [ ] Sample-level correction (add/drop samples)
-- [ ] Gradual adjustment (no audible artifacts)
-- [ ] Drift diagnostic display
+- [x] Drift rate estimation
+- [x] Rate correction (player resamples by up to ±1% to hold its queue depth)
+- [x] Gradual adjustment (no audible artifacts)
+- [ ] Measure and compensate output device latency automatically (manual slider for now)
 
 ## Phase 7: mDNS Discovery
 **Goal:** Automatic host/client discovery on LAN.
 
-- [ ] mDNS service advertisement (`_syncspeaker._tcp.local`)
-- [ ] mDNS service discovery
-- [ ] Device list population
-- [ ] No manual IP entry required
+- [x] mDNS service advertisement (`_syncspeaker._tcp.local`), tagged with the session code
+- [x] mDNS service discovery by code
+- [ ] Device list population (browse hosts without a code)
+- [x] No manual IP entry required
 
 ## Phase 8: Tauri + React UI
 **Goal:** Full desktop UI with device management and diagnostics.
 
-- [ ] Host mode / Client mode selection
+- [x] Host mode / Client mode selection (session code)
 - [ ] File picker for audio source
 - [ ] Connected devices list
 - [ ] Playback controls (play, pause, stop, seek)
 - [ ] Volume control per device
-- [ ] Sync diagnostics panel
+- [x] Sync diagnostics panel
 - [ ] Dark/light theme
 
 ## Phase 9: Opus Compression

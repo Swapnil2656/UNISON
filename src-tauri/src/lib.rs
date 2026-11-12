@@ -26,11 +26,10 @@ pub fn run() {
             commands::get_app_info,
             commands::list_audio_devices,
             commands::start_host,
-            commands::stop_host,
-            commands::connect_client,
-            commands::disconnect_client,
+            commands::join_session,
+            commands::stop_session,
+            commands::set_sync_trim,
             commands::get_status,
-            commands::get_sync_diagnostics,
         ])
         .run(tauri::generate_context!())
         .expect("error while running SyncSpeaker");
