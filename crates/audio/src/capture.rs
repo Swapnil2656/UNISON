@@ -260,11 +260,14 @@ impl AudioCapture {
             cpal::SampleFormat::I16 => build_stream::<i16>(&device, &config, packetizer),
             cpal::SampleFormat::U16 => build_stream::<u16>(&device, &config, packetizer),
             cpal::SampleFormat::I32 => build_stream::<i32>(&device, &config, packetizer),
+            cpal::SampleFormat::I8 => build_stream::<i8>(&device, &config, packetizer),
+            cpal::SampleFormat::U8 => build_stream::<u8>(&device, &config, packetizer),
+            cpal::SampleFormat::F64 => build_stream::<f64>(&device, &config, packetizer),
             other => anyhow::bail!("'{}' uses an unsupported sample format ({:?})", device_label, other),
         }
         .with_context(|| {
             format!(
-                "Could not open '{}' for capture. Check that this app is allowed to use the microphone in System Settings › Privacy & Security.",
+                "Could not open '{}' for capture. Check that this app is allowed to use the microphone in the system's privacy settings.",
                 device_label
             )
         })?;

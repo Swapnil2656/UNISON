@@ -169,6 +169,72 @@ async fn nothing_listening_is_unreachable() {
     assert!(matches!(err, ConnectError::Unreachable(_)), "{err:?}");
 }
 
+/// A port on this machine with nothing listening on it.
+async fn closed_port() -> u16 {
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    l.local_addr().unwrap().port()
+}
+
+fn local(port: u16) -> std::net::SocketAddr {
+    std::net::SocketAddr::from(([127, 0, 0, 1], port))
+}
+
+#[tokio::test]
+async fn scanning_finds_the_host_with_the_right_code_among_many_addresses() {
+    // A network with: nothing at most addresses, something that is not
+    // SyncSpeaker, two sessions with other codes, and the one we want.
+    let web_server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let web_port = web_server.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = web_server.accept().await {
+            let _ = stream.write_all(b"HTTP/1.1 400 Bad Request\r\n\r\n").await;
+        }
+    });
+    let other_a = StreamServer::new(Some(0), "11111");
+    let other_a_port = other_a.start().await.unwrap().port();
+    let other_b = StreamServer::new(Some(0), "22222");
+    let other_b_port = other_b.start().await.unwrap().port();
+    let (wanted, wanted_port) = start_server().await;
+
+    let mut addresses = Vec::new();
+    for _ in 0..40 {
+        addresses.push(local(closed_port().await));
+    }
+    addresses.extend([local(web_port), local(other_a_port), local(other_b_port)]);
+    addresses.insert(17, local(wanted_port));
+
+    let client = std::sync::Arc::new(StreamClient::new("Test Speaker".into()));
+    let started = std::time::Instant::now();
+    let (address, mut conn) = client
+        .connect_first(addresses, CODE)
+        .await
+        .expect("finds the session");
+    assert_eq!(address, local(wanted_port));
+    assert!(started.elapsed() < Duration::from_secs(3), "took {:?}", started.elapsed());
+
+    // It is a working connection to the right host, and only to that one.
+    wait_for_clients(&wanted, 1).await;
+    wanted.broadcast_audio(&packet(7)).unwrap();
+    let received = timeout(Duration::from_secs(2), conn.incoming.recv()).await.unwrap().unwrap();
+    assert!(matches!(received.message, Message::AudioData(p) if p.sequence == 7));
+    assert!(other_a.clients().is_empty());
+    assert!(other_b.clients().is_empty());
+}
+
+#[tokio::test]
+async fn scanning_reports_nothing_when_no_host_has_the_code() {
+    let other = StreamServer::new(Some(0), "11111");
+    let other_port = other.start().await.unwrap().port();
+    let mut addresses = vec![local(other_port)];
+    for _ in 0..20 {
+        addresses.push(local(closed_port().await));
+    }
+
+    let client = std::sync::Arc::new(StreamClient::new("Test Speaker".into()));
+    assert!(client.connect_first(addresses, CODE).await.is_none());
+    assert!(client.connect_first(Vec::new(), CODE).await.is_none());
+}
+
 #[tokio::test]
 async fn second_host_on_the_same_port_gets_a_clear_error() {
     let (_server, port) = start_server().await;

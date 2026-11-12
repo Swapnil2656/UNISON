@@ -8,12 +8,11 @@ description = "SyncSpeaker mDNS/Bonjour service discovery"
 
 [dependencies]
 mdns-sd = { workspace = true }
-tokio = { workspace = true }
 anyhow = { workspace = true }
-thiserror = { workspace = true }
 tracing = { workspace = true }
 serde = { workspace = true }
 uuid = { workspace = true }
+if-addrs = "0.13"
 
 [dev-dependencies]
 tracing-subscriber = { workspace = true }

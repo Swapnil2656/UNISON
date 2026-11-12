@@ -2,7 +2,7 @@
 
 **Synchronous distributed audio player**
 
-SyncSpeaker turns multiple computers on the same local network into synchronized speakers. All connected devices play the same audio at the same physical time — like Sonos, but using your existing computers. One computer shares its sound and shows a code; the others type the code to join.
+SyncSpeaker turns multiple computers on the same local network — Macs, Windows PCs and Linux machines — into synchronized speakers. All connected devices play the same audio at the same physical time — like Sonos, but using your existing computers. One computer shares its sound and shows a code; the others type the code to join.
 
 ```
                  HOST
@@ -23,7 +23,7 @@ SyncSpeaker turns multiple computers on the same local network into synchronized
 2. On the computer whose sound you want to share, press **Start hosting**. It shows a five-digit **session code**.
 3. On the other computer, type that code under **Play on this computer** and press **Join**.
 
-Both computers now play the host's sound together. More computers can join with the same code.
+Both computers now play the host's sound together. Any number of further computers can join with the same code, at any time, and leave without disturbing the rest.
 
 Prefer to pick the code yourself? Type it next to **Start hosting**, then type the same code on the other computer.
 
@@ -43,9 +43,13 @@ The joining computer needs nothing installed besides SyncSpeaker.
 
 ### If the code is not found
 
+The code alone should be enough. SyncSpeaker first asks the network who has the code; if nothing answers within about a second (many routers and firewalls drop that kind of question), it tries the code at every address on your local network instead. That takes a second or two longer.
+
+If it still is not found:
+
 - Check that both computers are on the same network and that the host screen still shows the code.
-- On the host, allow SyncSpeaker to accept incoming connections if macOS asks.
-- Some networks (guest Wi-Fi, some campuses and offices) stop devices from finding each other. The host screen shows a fallback such as `48213@192.168.1.20`; type that whole thing on the other computer.
+- On the host, allow SyncSpeaker to accept incoming connections when the system's firewall asks. This is the usual cause.
+- Networks that keep devices apart from each other entirely (guest Wi-Fi, some campuses and offices) cannot work. The host screen also shows a direct form such as `48213@192.168.1.20` to try.
 - Not on the same network at all? On the host, open **Sound source and options** and tick **Let computers on other networks join too** before hosting. The audio then travels through the public relay `bore.pub`: expect lower reliability, and note that the stream is not encrypted.
 
 ### If the two computers sound like an echo
@@ -88,18 +92,41 @@ Live audio from one Mac plays in sync on other Macs, paired by session code. Tes
 
 ## Supported Platforms
 
-| Platform | Status |
-|----------|--------|
-| macOS (Apple Silicon) | 🔨 In Development |
-| macOS (Intel) | Planned |
-| Windows | Planned |
-| Linux | Planned |
+| Platform | Join as a speaker | Host (share its sound) | Status |
+|----------|-------------------|------------------------|--------|
+| macOS | Yes | Yes, with BlackHole; one-click output switching | Used daily; two Macs tested together |
+| Windows 10/11 | Yes | Yes, with VB-CABLE; set the output by hand | Builds and passes tests in CI; not yet run on a real PC |
+| Linux | Yes | Yes, with a null sink; set the output by hand | Builds and passes tests in CI; not yet run on a real machine |
+
+Any mix works in one session: a Mac can host for Windows and Linux speakers, and the other way round. Every computer must run the same version of SyncSpeaker.
+
+### Hosting on Windows
+
+1. Install the free [VB-CABLE](https://vb-audio.com/Cable/) driver.
+2. In **Settings › System › Sound**, choose **CABLE Input** as the output device.
+3. In SyncSpeaker, **Sound to share** is **CABLE Output** and **Play here through** is your speakers, then press **Start hosting**.
+4. Allow SyncSpeaker through Windows Firewall when asked, or other computers cannot join.
+
+### Hosting on Linux
+
+With PulseAudio or PipeWire, create a virtual output and make it the default:
+
+```bash
+pactl load-module module-null-sink sink_name=syncspeaker sink_properties=device.description=SyncSpeaker
+pactl set-default-sink syncspeaker
+```
+
+Start hosting, then in `pavucontrol` (Recording tab) set SyncSpeaker's input to **Monitor of SyncSpeaker**, and (Playback tab) set SyncSpeaker's output to your real speakers.
 
 ## Prerequisites
 
 - **Rust** (latest stable)
 - **Node.js** >= 20
-- **Xcode Command Line Tools** (macOS)
+- **macOS:** Xcode Command Line Tools
+- **Windows:** Microsoft C++ Build Tools and WebView2 (preinstalled on Windows 11)
+- **Linux (Debian/Ubuntu):** `sudo apt install libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev libasound2-dev libxdo-dev libssl-dev build-essential`
+
+Ready-made installers for all three systems can be built on GitHub: open the repository's **Actions** tab, choose **Installers**, and press **Run workflow**. They are not code-signed, so each system asks for confirmation the first time the app is opened.
 
 ## Installation
 
@@ -138,9 +165,9 @@ cargo run -p syncspeaker-discovery --example find -- 48213
 
 ## Current Limitations
 
-- macOS only (Windows/Linux planned)
-- System audio capture on the host needs a loopback driver (BlackHole)
-- Uncompressed audio (about 3 Mbit/s per client); Opus planned
+- Windows and Linux builds are verified by automated build and tests only, not yet on real machines
+- System audio capture on the host needs a loopback device (BlackHole, VB-CABLE, or a null sink), and only macOS can switch the sound output for you
+- Uncompressed audio (about 3 Mbit/s per joined computer); Opus planned
 - Audio is not encrypted, and the session code is a convenience, not a password: anyone on the same network who learns it can listen
 - A client does not reconnect by itself if the host restarts
 - Sound hardware latency is not measured; use the timing slider when devices differ
@@ -150,7 +177,7 @@ cargo run -p syncspeaker-discovery --example find -- 48213
 
 | Phase | Milestone | Status |
 |-------|-----------|--------|
-| 1 | Two-Mac playback (live capture) | 🔨 needs a two-machine listening test |
+| 1 | Two-Mac playback (live capture) | ✅ |
 | 2 | Multiple clients | ✅ |
 | 3 | Clock synchronization | ✅ |
 | 4 | Timestamped playback | ✅ |
@@ -159,8 +186,8 @@ cargo run -p syncspeaker-discovery --example find -- 48213
 | 7 | mDNS discovery (by session code) | ✅ |
 | 8 | Tauri + React UI | 🔨 |
 | 9 | Opus compression | ⬜ |
-| 10 | Windows support | ⬜ |
-| 11 | Linux support | ⬜ |
+| 10 | Windows support | 🔨 builds and tests in CI; needs a run on a real PC |
+| 11 | Linux support | 🔨 builds and tests in CI; needs a run on a real machine |
 | 12 | Multimedia timeline | ⬜ |
 
 ## Synchronization Approach

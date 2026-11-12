@@ -24,6 +24,9 @@ fn host_is_found_by_its_code_and_not_by_another() {
     assert!(find_host(other, Duration::from_secs(2)).unwrap().is_none());
 
     drop(advertiser);
+    // The "goodbye" announcement is still crossing the network for a
+    // moment; a search started in that instant can overhear it.
+    std::thread::sleep(Duration::from_millis(500));
     assert!(
         find_host(&code, Duration::from_secs(2)).unwrap().is_none(),
         "session should disappear once the host stops"

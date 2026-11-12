@@ -20,7 +20,8 @@
 - [x] Client manager in host
 - [x] Fan-out TCP connections
 - [x] Client connect/disconnect handling
-- [ ] Verify with 3+ machines
+- [x] Verified with five simulated machines with different clocks (`crates/engine/tests/sync.rs`)
+- [ ] Verify with 3+ physical machines
 
 ## Phase 3: Clock Synchronization
 **Goal:** Establish accurate clock offset between host and each client.
@@ -87,16 +88,20 @@
 ## Phase 10: Windows Support
 **Goal:** SyncSpeaker runs on Windows.
 
-- [ ] WASAPI audio backend via `cpal`
-- [ ] Windows build and packaging
-- [ ] Cross-platform testing (Mac ↔ Windows)
+- [x] WASAPI audio backend via `cpal` (any device sample format)
+- [x] 1 ms timer resolution for the playout schedulers
+- [x] Windows build and tests in CI; installers via the Installers workflow
+- [ ] Run on a real PC; cross-platform listening test (Mac ↔ Windows)
+- [ ] Switch the Windows sound output from the app
+- [ ] Capture system sound without a virtual cable (WASAPI loopback)
 
 ## Phase 11: Linux Support
 **Goal:** SyncSpeaker runs on Linux.
 
-- [ ] PipeWire/ALSA audio backend via `cpal`
-- [ ] Linux build and packaging
-- [ ] Cross-platform testing (Mac ↔ Linux ↔ Windows)
+- [x] ALSA audio backend via `cpal` (any device sample format)
+- [x] Linux build and tests in CI; installers via the Installers workflow
+- [ ] Run on a real machine; cross-platform listening test (Mac ↔ Linux ↔ Windows)
+- [ ] Pick PulseAudio/PipeWire monitor sources from the app
 
 ## Phase 12: Multimedia Timeline
 **Goal:** Unified media timeline for future video sync.

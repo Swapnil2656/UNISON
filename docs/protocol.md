@@ -54,7 +54,11 @@ The host advertises the mDNS/Bonjour service `_syncspeaker._tcp.local.` with the
 | `name` | Display name of the host computer |
 | `ver` | Protocol version |
 
-A client browses for that service type and connects to the instance whose `code` matches what the user typed. If none is found and the code is a valid port number, it tries `bore.pub:<code>`, where a host that enabled the internet option listens.
+A client browses for that service type and connects to the instance whose `code` matches what the user typed.
+
+mDNS is multicast, and many routers and host firewalls drop it. If no answer arrives within about 1.2 seconds the client also **scans**: it opens a TCP connection to port 4953 at every address of its own private subnet (at most the 254 addresses of the /24 it is in), all at once, and runs the handshake with the code on each one that answers. Addresses with nothing listening fail immediately, a host with a different code answers with an error, and the host with the right code accepts. Only ordinary outbound TCP is needed, which is what already works whenever `CODE@ADDRESS` works.
+
+If neither finds a host and the code is a valid port number, the client tries `bore.pub:<code>`, where a host that enabled the internet option listens.
 
 ## Message Types
 
@@ -134,6 +138,8 @@ All times are nanoseconds since the Unix epoch on the sender's own clock.
 │              │              │ (nanos)      │              │ (f32 LE)     │
 └──────────────┴──────────────┴──────────────┴──────────────┴──────────────┘
 ```
+
+`StreamInfo` is JSON. Besides the stream format it carries `host_name`, the host computer's display name; it is optional, so hosts that do not send it are still accepted.
 
 `Timestamp` is the moment, on the host's clock, at which the first sample of the chunk must be heard. The host stamps each chunk 500 ms after it was captured.
 

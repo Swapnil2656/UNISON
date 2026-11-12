@@ -138,6 +138,15 @@ mod imp {
 mod tests {
     use super::*;
 
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn other_systems_say_so_instead_of_pretending() {
+        assert!(!can_set_system_output_device());
+        let error = set_system_output_device("Speakers").unwrap_err();
+        assert!(format!("{error:#}").contains("only supported on macOS"));
+    }
+
+    #[cfg(target_os = "macos")]
     #[test]
     fn unknown_device_is_refused_without_changing_anything() {
         let before = crate::default_output_device_name();

@@ -22,6 +22,12 @@ const RELAY_HOST: &str = "bore.pub";
 /// How long a client looks for the host on the local network
 const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(4);
 
+/// How long mDNS gets to answer before the local network is also scanned
+const SCAN_HEAD_START: Duration = Duration::from_millis(1200);
+
+/// Upper limit on scanning the local network for the session
+const SCAN_TIMEOUT: Duration = Duration::from_secs(3);
+
 /// How long to wait for an audio device to open
 const DEVICE_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -337,7 +343,7 @@ pub async fn start_host(
         (custom_code.unwrap_or_else(discovery::generate_code), None)
     };
 
-    let server = Arc::new(StreamServer::new(None, code.clone()));
+    let server = Arc::new(StreamServer::new(None, code.clone()).with_host_name(device_name()));
     server.start().await.map_err(|e| format!("{e:#}"))?;
 
     // Open the output by name rather than as "the default": the default is
@@ -465,7 +471,7 @@ pub async fn join_session(input: String, output_device: Option<String>) -> Resul
     let target = discovery::parse_join_input(&input)?;
     let guard = StartGuard::claim()?;
 
-    let client = StreamClient::new(device_name());
+    let client = Arc::new(StreamClient::new(device_name()));
     let joined = reach_host(&client, &target).await?;
 
     let output_name = output_device.clone().or_else(audio::default_output_device_name);
@@ -493,69 +499,66 @@ struct Joined {
 }
 
 /// Find the host for a join target and connect to it.
-async fn reach_host(client: &StreamClient, target: &JoinTarget) -> Result<Joined, String> {
+async fn reach_host(client: &Arc<StreamClient>, target: &JoinTarget) -> Result<Joined, String> {
     let code = target.code().to_string();
 
     if let JoinTarget::Direct { host, port, .. } = target {
         let port = port.unwrap_or(network::DEFAULT_PORT);
         return match client.connect(host, port, &code).await {
             Ok(connection) => Ok(Joined {
+                host_name: host_name_of(&connection, host),
                 connection,
-                host_name: host.clone(),
                 route: format!("direct to {host}"),
             }),
             Err(e) => Err(explain(&e, &code)),
         };
     }
 
-    // 1. Same network: find the host by its code.
-    let found = {
+    // 1. Same network. Ask who has this code (mDNS). Where that works the
+    //    answer comes within a fraction of a second.
+    let mut search = {
         let code = code.clone();
         tokio::task::spawn_blocking(move || discovery::find_host(&code, DISCOVERY_TIMEOUT))
-            .await
-            .map_err(|e| e.to_string())?
     };
-    let discovery_note = match found {
-        Ok(Some(host)) => {
-            let mut last_error = None;
-            for address in &host.addresses {
-                match client.connect(&address.to_string(), host.port, &code).await {
-                    Ok(connection) => {
-                        return Ok(Joined {
-                            connection,
-                            host_name: host.name.clone(),
-                            route: format!("local network, {address}"),
-                        })
-                    }
-                    Err(e) if e.should_try_next_address() => last_error = Some(e),
-                    Err(e) => return Err(explain(&e, &code)),
-                }
+    let mut discovery_note = String::new();
+    let mut searching = true;
+    if let Ok(finished) = tokio::time::timeout(SCAN_HEAD_START, &mut search).await {
+        searching = false;
+        match finished.map_err(|e| e.to_string())? {
+            Ok(Some(host)) => return join_discovered(client, &host, &code).await,
+            Ok(None) => {}
+            Err(e) => {
+                tracing::warn!("Local network search failed: {e:#}");
+                discovery_note = format!(" (The local network search itself failed: {e:#}.)");
             }
-            // Found but not connectable: almost always the host's firewall.
-            let tried: Vec<String> = host.addresses.iter().map(|a| a.to_string()).collect();
-            return Err(format!(
-                "Found '{}' on this network but could not connect to it at {} ({}). \
-                 On the host computer, allow SyncSpeaker to accept incoming connections \
-                 (System Settings › Network › Firewall) and try again.",
-                host.name,
-                tried.join(", "),
-                last_error.map(|e| e.to_string()).unwrap_or_default(),
-            ));
         }
-        Ok(None) => String::new(),
-        Err(e) => {
-            tracing::warn!("Local network search failed: {e:#}");
-            format!(" (The local network search itself failed: {e:#}.)")
-        }
-    };
+    }
 
-    // 2. Different networks: the host may have opened the session on the relay.
+    // 2. No answer yet. Many networks and firewalls drop mDNS, so go and
+    //    look: try this code at every address on the local network.
+    if let Some(joined) = scan_local_network(client, &code).await {
+        return Ok(joined);
+    }
+
+    // 3. Give a slow mDNS answer the rest of its time.
+    if searching {
+        match search.await.map_err(|e| e.to_string())? {
+            Ok(Some(host)) => return join_discovered(client, &host, &code).await,
+            Ok(None) => {}
+            Err(e) => {
+                tracing::warn!("Local network search failed: {e:#}");
+                discovery_note = format!(" (The local network search itself failed: {e:#}.)");
+            }
+        }
+    }
+
+    // 4. Different networks: the host may have opened the session on the relay.
     if let Some(port) = discovery::code_as_port(&code) {
         match client.connect(RELAY_HOST, port, &code).await {
             Ok(connection) => {
                 return Ok(Joined {
+                    host_name: host_name_of(&connection, "Remote host"),
                     connection,
-                    host_name: "Remote host".into(),
                     route: "internet relay".into(),
                 })
             }
@@ -566,9 +569,71 @@ async fn reach_host(client: &StreamClient, target: &JoinTarget) -> Result<Joined
 
     Err(format!(
         "No session with code {code} was found.{discovery_note} Check that the other computer is hosting and shows \
-         this code, and that both computers are on the same Wi-Fi network. If this network blocks device \
-         discovery, type the code followed by the host's address, like {code}@192.168.1.20."
+         this code, that both computers are on the same network, and that the host's firewall lets SyncSpeaker \
+         accept incoming connections. You can also type the code followed by the host's address, like \
+         {code}@192.168.1.20."
     ))
+}
+
+/// The name the host gave for itself, or `fallback` for hosts that give none
+fn host_name_of(connection: &Connection, fallback: &str) -> String {
+    connection
+        .stream
+        .host_name
+        .clone()
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| fallback.to_string())
+}
+
+/// Join a host that answered the "who has this code" query.
+async fn join_discovered(
+    client: &StreamClient,
+    host: &discovery::DiscoveredHost,
+    code: &str,
+) -> Result<Joined, String> {
+    let mut last_error = None;
+    for address in &host.addresses {
+        match client.connect(&address.to_string(), host.port, code).await {
+            Ok(connection) => {
+                return Ok(Joined {
+                    connection,
+                    host_name: host.name.clone(),
+                    route: format!("local network, {address}"),
+                })
+            }
+            Err(e) if e.should_try_next_address() => last_error = Some(e),
+            Err(e) => return Err(explain(&e, code)),
+        }
+    }
+    // Found but not connectable: almost always the host's firewall.
+    let tried: Vec<String> = host.addresses.iter().map(|a| a.to_string()).collect();
+    Err(format!(
+        "Found '{}' on this network but could not connect to it at {} ({}). \
+         On the host computer, allow SyncSpeaker through the firewall \
+         (it must be able to accept incoming connections) and try again.",
+        host.name,
+        tried.join(", "),
+        last_error.map(|e| e.to_string()).unwrap_or_default(),
+    ))
+}
+
+/// Look for the session at every address on the local network.
+async fn scan_local_network(client: &Arc<StreamClient>, code: &str) -> Option<Joined> {
+    let targets: Vec<std::net::SocketAddr> = discovery::lan_scan_targets()
+        .into_iter()
+        .map(|ip| std::net::SocketAddr::from((ip, network::DEFAULT_PORT)))
+        .collect();
+    tracing::info!("Looking for session {} at {} local addresses", code, targets.len());
+
+    let (address, connection) = tokio::time::timeout(SCAN_TIMEOUT, client.connect_first(targets, code))
+        .await
+        .ok()??;
+    let ip = address.ip().to_string();
+    Some(Joined {
+        host_name: host_name_of(&connection, &ip),
+        connection,
+        route: format!("local network, {ip}"),
+    })
 }
 
 fn explain(error: &ConnectError, code: &str) -> String {
@@ -850,6 +915,9 @@ mod tests {
             }
         }
         assert!(ended, "client was not told the host stopped");
+        // The host's "goodbye" announcement is still crossing the network
+        // for a moment; a search started in that instant can overhear it.
+        tokio::time::sleep(Duration::from_millis(500)).await;
         assert!(find(&code, 2).await.is_none(), "session still advertised after stopping");
         StreamServer::new(None, "0000")
             .start()
@@ -969,6 +1037,43 @@ mod tests {
         }
 
         stop_session().await.expect("stops");
+        assert_eq!(get_status().mode, "idle");
+    }
+
+    /// The situation reported from two real computers: the host is there,
+    /// but nothing answers the "who has this code" query, so only
+    /// CODE@ADDRESS used to work.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "uses this machine's audio devices and local network"]
+    async fn joining_by_code_works_when_discovery_gets_no_answer() {
+        let _serial = SERIAL.lock().await;
+
+        // A host on the usual port that is NOT advertised over mDNS.
+        let code = discovery::generate_code();
+        let server = Arc::new(
+            StreamServer::new(None, code.clone()).with_host_name("Quiet Host"),
+        );
+        server.start().await.expect("the usual port is free");
+        assert!(find(&code, 2).await.is_none(), "this test needs an unadvertised host");
+
+        let started = std::time::Instant::now();
+        let summary = join_session(code.clone(), None).await.expect("joins with the code alone");
+        let took = started.elapsed();
+
+        assert!(summary.contains("Quiet Host"), "{summary}");
+        assert!(summary.contains("local network"), "{summary}");
+        assert!(took < Duration::from_secs(5), "took {took:?}");
+        assert_eq!(server.clients().len(), 1);
+        let client = get_status().client.expect("joined");
+        assert_eq!(client.code, code);
+        assert!(client.sync.connected);
+
+        stop_session().await.expect("leaves");
+
+        // A code nobody is hosting is still reported as not found.
+        let nobody = if code == "11111" { "22222" } else { "11111" };
+        let error = join_session(format!("{nobody}@127.0.0.1"), None).await.unwrap_err();
+        assert!(error.contains("did not accept code"), "{error}");
         assert_eq!(get_status().mode, "idle");
     }
 

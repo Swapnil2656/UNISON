@@ -151,6 +151,9 @@ pub struct StreamInfo {
     pub codec: Codec,
     pub chunk_duration_ms: u32,
     pub total_frames: Option<u64>,
+    /// Display name of the host computer. Absent from hosts that predate it.
+    #[serde(default)]
+    pub host_name: Option<String>,
 }
 
 /// A single timestamped audio chunk

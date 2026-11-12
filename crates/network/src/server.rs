@@ -35,6 +35,7 @@ type ClientList = Arc<Mutex<Vec<ConnectedClient>>>;
 pub struct StreamServer {
     port: u16,
     join_code: String,
+    host_name: Option<String>,
     clients: ClientList,
     /// Broadcast channel for sending encoded messages to all client handler tasks
     audio_tx: broadcast::Sender<Arc<Vec<u8>>>,
@@ -50,10 +51,17 @@ impl StreamServer {
         Self {
             port: port.unwrap_or(DEFAULT_PORT),
             join_code: join_code.into(),
+            host_name: None,
             clients: Arc::new(Mutex::new(Vec::new())),
             audio_tx,
             accept_task: Mutex::new(None),
         }
+    }
+
+    /// Name shown to the people who join, e.g. this computer's name
+    pub fn with_host_name(mut self, name: impl Into<String>) -> Self {
+        self.host_name = Some(name.into());
+        self
     }
 
     /// Snapshot of the currently connected clients
@@ -96,6 +104,7 @@ impl StreamServer {
         let clients = self.clients.clone();
         let audio_tx = self.audio_tx.clone();
         let join_code = self.join_code.clone();
+        let host_name = self.host_name.clone();
 
         let task = tokio::spawn(async move {
             // Handlers live in this set so that they die with the accept loop.
@@ -108,9 +117,10 @@ impl StreamServer {
                             let clients = clients.clone();
                             let audio_rx = audio_tx.subscribe();
                             let join_code = join_code.clone();
+                            let host_name = host_name.clone();
                             handlers.spawn(async move {
                                 let peer = peer_addr.to_string();
-                                match handle_client(stream, peer.clone(), join_code, clients, audio_rx).await {
+                                match handle_client(stream, peer.clone(), join_code, host_name, clients, audio_rx).await {
                                     Ok(()) => info!("Client {} disconnected", peer),
                                     Err(e) => warn!("Client {} dropped: {:#}", peer, e),
                                 }
@@ -175,6 +185,7 @@ async fn handle_client(
     mut stream: TcpStream,
     address: String,
     join_code: String,
+    host_name: Option<String>,
     clients: ClientList,
     mut audio_rx: broadcast::Receiver<Arc<Vec<u8>>>,
 ) -> Result<()> {
@@ -214,6 +225,7 @@ async fn handle_client(
         codec: proto::Codec::PcmF32,
         chunk_duration_ms: proto::CHUNK_DURATION_MS,
         total_frames: None,
+        host_name,
     });
     send(&mut stream, &proto::encode(&accept)?).await?;
 
