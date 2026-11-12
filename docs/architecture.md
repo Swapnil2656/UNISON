@@ -69,6 +69,15 @@ Session codes and how they turn into an address. Generates and validates codes, 
 ### `syncspeaker-engine` (crates/engine/)
 The two session pipelines, wired from the crates above with no audio hardware involved: `HostPipeline` (packets → network + local playout) and `ClientPipeline` (network → clock sync → playout). Its tests run a full host and client with deliberately mismatched clocks.
 
+### Platforms
+
+Everything except two small pieces is the same code on macOS, Windows and Linux (`cpal` for audio, `mdns-sd` for discovery, Tauri for the window):
+
+- **Switching the system's sound output** (`audio/system_output.rs`) is implemented for macOS only. Elsewhere the UI tells the user which device to select.
+- **Timer resolution** (`engine`): Windows wakes sleeping threads only every ~15.6 ms by default, which would let each device release audio late by a different amount. The pipelines request 1 ms resolution on Windows.
+
+The player and the capture path both use the sound card's own sample rate, channel count and sample type, and convert to and from the 48 kHz stereo float stream.
+
 ### `syncspeaker-desktop` (src-tauri/)
 The Tauri app. Owns the audio device threads and the single current session (idle, hosting, or joined), and exposes it to the UI as commands: `start_host`, `join_session`, `stop_session`, `set_sync_trim`, `get_status`.
 
@@ -86,7 +95,7 @@ Host                                         Client
  │──────────── StreamInfo, then audio ───────►│
 ```
 
-If the network blocks mDNS, the client can type `48213@192.168.1.20` to connect by address; the code is still checked. If the host enabled the internet option, the same code is also reachable at `bore.pub:48213` and the client tries that when nothing answers locally.
+If mDNS gets no answer (multicast is often dropped by routers and firewalls), the client tries the code at every address on its local subnet over plain TCP, so the code alone still works. As a last resort the user can type `48213@192.168.1.20` to connect by address; the code is checked in every case. If the host enabled the internet option, the same code is also reachable at `bore.pub:48213` and the client tries that when nothing answers locally.
 
 Bluetooth is not used. It cannot carry this: a computer cannot act as a Bluetooth speaker for another computer on every platform, Bluetooth audio adds 100–300 ms of delay that varies and cannot be measured, and Bluetooth data links are too slow for uncompressed audio. Wi-Fi/Ethernet carries the audio; the code replaces typing an address.
 

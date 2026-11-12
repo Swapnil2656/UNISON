@@ -1,5 +1,7 @@
 //! TCP client for receiving SyncSpeaker audio streams
 
+use std::net::SocketAddr;
+use std::sync::Arc;
 use std::time::Duration;
 
 use syncspeaker_protocol::{self as proto, Message, ProtocolError};
@@ -7,12 +9,17 @@ use thiserror::Error;
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
+use tokio::task::JoinSet;
 use tracing::{info, warn};
 
 use crate::{read_message, FrameReader, HANDSHAKE_TIMEOUT};
 
 /// How long to wait for the TCP connection itself
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// How long to wait for each address when trying many at once. Computers on
+/// the same network answer within a few milliseconds or not at all.
+const SCAN_CONNECT_TIMEOUT: Duration = Duration::from_millis(700);
 
 /// Why a connection attempt failed
 #[derive(Debug, Error)]
@@ -87,11 +94,55 @@ impl StreamClient {
         port: u16,
         join_code: &str,
     ) -> Result<Connection, ConnectError> {
+        info!("Connecting to {}:{}", host, port);
+        self.connect_within(host, port, join_code, CONNECT_TIMEOUT).await
+    }
+
+    /// Try every address at once and join the first host that accepts the
+    /// session code. Returns that host's address with the connection, or
+    /// `None` if none of them is a host for this code.
+    ///
+    /// This is how a session is found on a network where discovery does not
+    /// work: addresses with nothing listening fail fast, and a SyncSpeaker
+    /// host with a different code turns the attempt away.
+    pub async fn connect_first(
+        self: &Arc<Self>,
+        addresses: impl IntoIterator<Item = SocketAddr>,
+        join_code: &str,
+    ) -> Option<(SocketAddr, Connection)> {
+        let mut attempts = JoinSet::new();
+        for address in addresses {
+            let client = self.clone();
+            let code = join_code.to_string();
+            attempts.spawn(async move {
+                client
+                    .connect_within(&address.ip().to_string(), address.port(), &code, SCAN_CONNECT_TIMEOUT)
+                    .await
+                    .map(|connection| (address, connection))
+            });
+        }
+
+        while let Some(finished) = attempts.join_next().await {
+            if let Ok(Ok(joined)) = finished {
+                // Dropping the set cancels the attempts still in flight.
+                info!("Found the session at {}", joined.0);
+                return Some(joined);
+            }
+        }
+        None
+    }
+
+    async fn connect_within(
+        &self,
+        host: &str,
+        port: u16,
+        join_code: &str,
+        connect_timeout: Duration,
+    ) -> Result<Connection, ConnectError> {
         let target = format!("{host}:{port}");
-        info!("Connecting to {}", target);
 
         let mut stream =
-            match tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect((host, port))).await {
+            match tokio::time::timeout(connect_timeout, TcpStream::connect((host, port))).await {
                 Ok(Ok(stream)) => stream,
                 Ok(Err(e)) => return Err(ConnectError::Unreachable(format!("{target} ({e})"))),
                 Err(_) => return Err(ConnectError::Unreachable(format!("{target} (timed out)"))),

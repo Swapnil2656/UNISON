@@ -64,6 +64,32 @@ impl LocalClock {
     }
 }
 
+/// Make short sleeps actually short.
+///
+/// The schedulers wake every 2 ms. Windows by default only wakes sleeping
+/// threads on a ~15.6 ms tick, which would let each device release audio up
+/// to that much late, each at a different moment. Asking for 1 ms timer
+/// resolution is the standard remedy for media software. Other systems
+/// already have fine-grained timers.
+fn enable_precise_timers() {
+    #[cfg(windows)]
+    {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            #[link(name = "winmm")]
+            extern "system" {
+                #[allow(non_snake_case)]
+                fn timeBeginPeriod(uPeriod: u32) -> u32;
+            }
+            // SAFETY: a plain Win32 call taking an integer. The request
+            // lasts for the life of the process, which is what is wanted.
+            unsafe {
+                timeBeginPeriod(1);
+            }
+        });
+    }
+}
+
 fn stream_format() -> (u32, u16) {
     (proto::DEFAULT_SAMPLE_RATE, proto::DEFAULT_CHANNELS)
 }
@@ -83,6 +109,7 @@ impl HostPipeline {
         mut packets: UnboundedReceiver<AudioPacket>,
         monitor: Option<SharedSampleBuffer>,
     ) -> Self {
+        enable_precise_timers();
         let jitter = Arc::new(Mutex::new(JitterBuffer::new(0, 5000, 20)));
         let mut tasks = Vec::new();
 
@@ -159,6 +186,7 @@ pub struct ClientPipeline {
 
 impl ClientPipeline {
     pub fn start(conn: Connection, ring: SharedSampleBuffer, clock: LocalClock) -> Self {
+        enable_precise_timers();
         let Connection {
             mut incoming,
             outgoing,

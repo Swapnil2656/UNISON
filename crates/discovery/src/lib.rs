@@ -255,6 +255,54 @@ pub fn find_host(code: &str, timeout: Duration) -> Result<Option<DiscoveredHost>
     Ok(found)
 }
 
+/// Largest number of addresses `lan_scan_targets` returns per network
+const SCAN_LIMIT_PER_NETWORK: u32 = 254;
+
+/// Addresses on this computer's local networks where a host could be.
+///
+/// This is the fallback for networks where mDNS does not get through
+/// (multicast filtered by the router, or blocked by a firewall on this
+/// computer): the caller tries a plain TCP connection to each address.
+/// Only private networks are listed, and at most the 254 addresses around
+/// this computer's own address on each. This computer's own address is
+/// included, so a session hosted by another copy of the app on the same
+/// machine is found too.
+pub fn lan_scan_targets() -> Vec<Ipv4Addr> {
+    let mut targets = Vec::new();
+
+    for interface in if_addrs::get_if_addrs().unwrap_or_default() {
+        if let if_addrs::IfAddr::V4(v4) = interface.addr {
+            targets.extend(scan_range(v4.ip, v4.netmask));
+        }
+    }
+
+    targets.sort();
+    targets.dedup();
+    targets
+}
+
+/// The host addresses of the private network `ip`/`netmask`, or of the /24
+/// around `ip` if the network is larger than that. Empty for anything that
+/// is not an ordinary private LAN address.
+fn scan_range(ip: Ipv4Addr, netmask: Ipv4Addr) -> Vec<Ipv4Addr> {
+    if !ip.is_private() {
+        return Vec::new();
+    }
+
+    // Never look further than the /24 this computer is in.
+    let mask = u32::from(netmask) | 0xFFFF_FF00;
+    let network = u32::from(ip) & mask;
+    let broadcast = network | !mask;
+    if broadcast - network < 2 {
+        return Vec::new(); // point-to-point link: no other hosts
+    }
+
+    (network + 1..broadcast)
+        .take(SCAN_LIMIT_PER_NETWORK as usize)
+        .map(Ipv4Addr::from)
+        .collect()
+}
+
 /// Keep IPv4 addresses only (the host listens on IPv4) and put the ones most
 /// likely to be reachable first: ordinary private LAN addresses, then
 /// anything else, then self-assigned link-local addresses.
@@ -348,6 +396,57 @@ mod tests {
         assert!(parse_join_input("@192.168.1.20").is_err());
         assert!(parse_join_input("48213@192.168.1.20:notaport").is_err());
         assert!(parse_join_input("48213@192.168.1.20:99999").is_err());
+    }
+
+    fn ip(s: &str) -> Ipv4Addr {
+        s.parse().unwrap()
+    }
+
+    #[test]
+    fn scan_covers_every_host_address_of_a_home_network() {
+        let range = scan_range(ip("192.168.31.157"), ip("255.255.255.0"));
+        assert_eq!(range.len(), 254);
+        assert_eq!(range.first(), Some(&ip("192.168.31.1")));
+        assert_eq!(range.last(), Some(&ip("192.168.31.254")));
+        assert!(range.contains(&ip("192.168.31.100")));
+        assert!(range.contains(&ip("192.168.31.157"))); // itself: another copy of the app may host
+        assert!(!range.contains(&ip("192.168.31.0"))); // network address
+        assert!(!range.contains(&ip("192.168.31.255"))); // broadcast address
+    }
+
+    #[test]
+    fn scan_of_a_large_network_stays_within_the_nearest_254_addresses() {
+        // A /16 has 65534 hosts; only the /24 around this computer is tried.
+        let range = scan_range(ip("10.20.30.40"), ip("255.255.0.0"));
+        assert_eq!(range.len(), 254);
+        assert!(range.iter().all(|a| a.octets()[..3] == [10, 20, 30]));
+    }
+
+    #[test]
+    fn scan_of_a_small_network_stays_inside_it() {
+        // A /28 at 192.168.1.16 has hosts .17 to .30.
+        let range = scan_range(ip("192.168.1.20"), ip("255.255.255.240"));
+        assert_eq!(range.len(), 14);
+        assert_eq!(range.first(), Some(&ip("192.168.1.17")));
+        assert_eq!(range.last(), Some(&ip("192.168.1.30")));
+    }
+
+    #[test]
+    fn scan_ignores_networks_that_are_not_a_private_lan() {
+        assert!(scan_range(ip("127.0.0.1"), ip("255.0.0.0")).is_empty()); // loopback
+        assert!(scan_range(ip("169.254.10.5"), ip("255.255.0.0")).is_empty()); // self-assigned
+        assert!(scan_range(ip("8.8.8.8"), ip("255.255.255.0")).is_empty()); // public
+        assert!(scan_range(ip("100.64.0.7"), ip("255.192.0.0")).is_empty()); // carrier/VPN range
+        assert!(scan_range(ip("192.168.1.1"), ip("255.255.255.254")).is_empty()); // point-to-point
+    }
+
+    #[test]
+    fn scan_targets_on_this_machine_are_private_and_unique() {
+        let targets = lan_scan_targets();
+        assert!(targets.iter().all(|t| t.is_private()));
+        let mut unique = targets.clone();
+        unique.dedup();
+        assert_eq!(unique.len(), targets.len());
     }
 
     #[test]

@@ -68,7 +68,38 @@ function spaced(code: string) {
   return `${code.slice(0, split)} ${code.slice(split)}`;
 }
 
-const isLoopback = (name: string) => /blackhole|loopback|soundflower|vb-cable|stereo mix/i.test(name);
+// Virtual "cable" devices that carry a computer's own sound back in as an
+// input: BlackHole and Soundflower on macOS, VB-CABLE on Windows, monitor
+// sources on Linux.
+const isLoopback = (name: string) =>
+  /blackhole|loopback|soundflower|vb-audio|vb-cable|cable (in|out)put|monitor of/i.test(name);
+
+/** What a computer needs before it can share everything it plays. */
+function loopbackHelp(platform: string | undefined) {
+  switch (platform) {
+    case "windows":
+      return {
+        driver: "VB-CABLE",
+        pick: "pick “CABLE Output” as the sound to share",
+        settings: "Settings › System › Sound",
+      };
+    case "linux":
+      return {
+        driver: "a null sink (pactl load-module module-null-sink)",
+        pick: "share its monitor source",
+        settings: "your sound settings",
+      };
+    default:
+      return {
+        driver: "BlackHole",
+        pick: "pick it as the sound to share",
+        settings: "System Settings › Sound › Output",
+      };
+  }
+}
+
+/** The output device that feeds a loopback input (they are named differently on Windows). */
+const outputFor = (input: string) => input.replace(/cable output/i, "CABLE Input");
 
 function App() {
   const [appInfo, setAppInfo] = useState<AppInfo | null>(null);
@@ -163,6 +194,7 @@ function App() {
   };
 
   const { host, client } = status;
+  const help = loopbackHelp(appInfo?.platform);
   // True when everything this computer plays is going into the capture device.
   const routed = host !== null && host.system_output === host.input_device;
 
@@ -187,16 +219,16 @@ function App() {
       <main className="app-main">
         {!host && !client && (
           <div className="mode-selector">
-            <h2>Play in sync on two computers</h2>
+            <h2>Play in sync on all your computers</h2>
             <p className="subtitle">
-              One computer shares its sound and shows a code. Enter that code on the other computer and both
-              play together.
+              One computer shares its sound and shows a code. Enter that code on every other computer and they
+              all play together.
             </p>
 
             <div className="mode-cards">
               <section className="mode-card">
                 <h3>Share this computer's sound</h3>
-                <p>Start a session and get a code for the other computer.</p>
+                <p>Start a session and get a code for your other computers.</p>
 
                 <div className="code-entry">
                   <input
@@ -254,8 +286,8 @@ function App() {
 
                 {devices && !devices.input.some(isLoopback) && (
                   <p className="device-hint">
-                    To share everything this Mac plays (not just the microphone), install the free{" "}
-                    <strong>BlackHole</strong> audio driver and pick it as the sound to share.
+                    To share everything this computer plays (not just the microphone), set up{" "}
+                    <strong>{help.driver}</strong> and {help.pick}.
                   </p>
                 )}
               </section>
@@ -308,8 +340,8 @@ function App() {
               <h3>Session code</h3>
               <div className="big-code">{spaced(host.code)}</div>
               <p className="code-help">
-                On the other computer, open SyncSpeaker, type this code under “Play on this computer” and press
-                Join.
+                On each other computer, open SyncSpeaker, type this code under “Play on this computer” and press
+                Join. Any number of computers can join.
               </p>
             </div>
 
@@ -337,8 +369,8 @@ function App() {
                   </>
                 ) : isLoopback(host.input_device) ? (
                   <>
-                    Set this computer's sound output to <strong>{host.input_device}</strong> in the system sound
-                    settings, then play something. You will hear it here through {host.output_device}.
+                    Set this computer's sound output to <strong>{outputFor(host.input_device)}</strong> in{" "}
+                    {help.settings}, then play something. You will hear it here through {host.output_device}.
                   </>
                 ) : (
                   <>Nothing is coming from {host.input_device}. Play something, or pick another sound source.</>
@@ -358,11 +390,13 @@ function App() {
 
             <div className="status-panel">
               <div className="status-row">
-                <span className="status-label">Speakers joined</span>
+                <span className="status-label">
+                  Speakers joined{host.speakers.length > 0 && ` (${host.speakers.length})`}
+                </span>
                 <span className={`status-value ${host.speakers.length ? "active" : ""}`}>
                   {host.speakers.length
                     ? host.speakers.map((s) => s.name).join(", ")
-                    : "Waiting for the other computer…"}
+                    : "Waiting for other computers…"}
                 </span>
               </div>
               <div className="status-row">
