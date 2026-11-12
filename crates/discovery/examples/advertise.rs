@@ -3,6 +3,8 @@ use std::time::Duration;
 use syncspeaker_discovery::ServiceAdvertiser;
 
 fn main() {
+    // Show what the mDNS layer logs, as the app does.
+    tracing_subscriber::fmt().init();
     let mut args = std::env::args().skip(1);
     let code = args.next().unwrap_or_else(|| "48213".into());
     let secs: u64 = args.next().and_then(|s| s.parse().ok()).unwrap_or(20);

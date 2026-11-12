@@ -94,6 +94,12 @@ struct HostSession {
     lan_addresses: Vec<String>,
     input_device: String,
     output_device: String,
+    /// Whether the capture device can also be the system's sound output
+    /// (true for loopback devices such as BlackHole, false for microphones)
+    can_route_system_sound: bool,
+    /// The system sound output to put back when hosting stops, if this
+    /// session changed it
+    restore_output: Option<String>,
     capture: Arc<audio::CaptureStats>,
     started_ns: u64,
     relay: Arc<Mutex<RelayState>>,
@@ -104,8 +110,49 @@ struct HostSession {
     _stop_player: std_mpsc::Sender<()>,
 }
 
+impl HostSession {
+    /// Send everything this computer plays into the capture device, by
+    /// making it the system's sound output. Remembers what to put back.
+    fn route_system_sound(&mut self) -> Result<(), String> {
+        if !self.can_route_system_sound {
+            return Err(format!(
+                "'{}' cannot be used as a sound output. To share everything this computer plays, \
+                 pick a loopback device such as BlackHole as the sound to share.",
+                self.input_device
+            ));
+        }
+        let current = audio::default_output_device_name();
+        if current.as_deref() == Some(self.input_device.as_str()) {
+            return Ok(()); // already routed
+        }
+        audio::set_system_output_device(&self.input_device).map_err(|e| format!("{e:#}"))?;
+        // Keep the first one remembered: that is the user's own choice.
+        if self.restore_output.is_none() {
+            self.restore_output = current;
+        }
+        tracing::info!("System sound output switched to {}", self.input_device);
+        Ok(())
+    }
+
+    /// Undo `route_system_sound`. Does nothing if this session did not
+    /// switch the output, or if it has been changed again since.
+    fn restore_system_sound(&mut self) {
+        let Some(original) = self.restore_output.take() else {
+            return;
+        };
+        if audio::default_output_device_name().as_deref() != Some(self.input_device.as_str()) {
+            return; // changed by the user in the meantime: leave their choice alone
+        }
+        match audio::set_system_output_device(&original) {
+            Ok(()) => tracing::info!("System sound output switched back to {}", original),
+            Err(e) => tracing::warn!("Could not switch the sound output back to {}: {e:#}", original),
+        }
+    }
+}
+
 impl Drop for HostSession {
     fn drop(&mut self) {
+        self.restore_system_sound();
         self.server.stop();
         if let Some(task) = self.relay_task.take() {
             task.abort();
@@ -293,7 +340,9 @@ pub async fn start_host(
     let server = Arc::new(StreamServer::new(None, code.clone()));
     server.start().await.map_err(|e| format!("{e:#}"))?;
 
-    let (monitor, stop_player) = spawn_player(output_device)?;
+    // Open the output by name rather than as "the default": the default is
+    // about to be pointed at the capture device.
+    let (monitor, stop_player) = spawn_player(output_name.clone())?;
     let (packet_tx, packet_rx) = tokio::sync::mpsc::unbounded_channel();
     let (capture, stop_capture) = spawn_capture(input_device, packet_tx)?;
     let pipeline = HostPipeline::start(server.clone(), packet_rx, Some(monitor));
@@ -338,6 +387,11 @@ pub async fn start_host(
         advertiser,
         discovery_error,
         lan_addresses: lan_addresses(),
+        can_route_system_sound: audio::can_set_system_output_device()
+            && input_name
+                .as_ref()
+                .is_some_and(|input| audio::list_output_devices().contains(input)),
+        restore_output: None,
         input_device: input_name.unwrap_or_else(|| "System default".into()),
         output_device: output_name.unwrap_or_else(|| "System default".into()),
         capture,
@@ -547,6 +601,35 @@ pub async fn stop_session() -> Result<(), String> {
         .map_err(|e| e.to_string())
 }
 
+/// Stop any session immediately. Called when the app is closing, so that a
+/// sound output this app switched is switched back.
+pub fn shutdown() {
+    let session = std::mem::replace(&mut *SESSION.lock().unwrap(), Session::Idle);
+    drop(session);
+}
+
+/// While hosting: send everything this computer plays to the capture device
+/// by making it the system's sound output. Undone when hosting stops.
+#[tauri::command]
+pub fn route_system_sound() -> Result<(), String> {
+    match &mut *SESSION.lock().unwrap() {
+        Session::Host(host) => host.route_system_sound(),
+        _ => Err("Not hosting a session.".into()),
+    }
+}
+
+/// While hosting: put the system's sound output back to what it was.
+#[tauri::command]
+pub fn restore_system_sound() -> Result<(), String> {
+    match &mut *SESSION.lock().unwrap() {
+        Session::Host(host) => {
+            host.restore_system_sound();
+            Ok(())
+        }
+        _ => Err("Not hosting a session.".into()),
+    }
+}
+
 /// Adjust this speaker's timing by ear: positive plays later, negative earlier.
 #[tauri::command]
 pub fn set_sync_trim(trim_ms: i64) -> Result<i64, String> {
@@ -573,6 +656,12 @@ pub struct HostStatus {
     pub discovery_error: Option<String>,
     pub input_device: String,
     pub output_device: String,
+    /// Where this computer's sound is going right now
+    pub system_output: Option<String>,
+    /// Whether the app can point the system's sound at the capture device
+    pub can_route_system_sound: bool,
+    /// The output that will be put back when hosting stops, if the app switched it
+    pub restore_output: Option<String>,
     /// Capture level, 0.0 to 1.0
     pub level: f32,
     /// How long the capture device has delivered nothing but silence
@@ -622,6 +711,9 @@ pub fn get_status() -> AppStatus {
                     discovery_error: host.discovery_error.clone(),
                     input_device: host.input_device.clone(),
                     output_device: host.output_device.clone(),
+                    system_output: audio::default_output_device_name(),
+                    can_route_system_sound: host.can_route_system_sound,
+                    restore_output: host.restore_output.clone(),
                     level: host.capture.level(),
                     silent_ms: now.saturating_sub(last_sound) / 1_000_000,
                     relay: host.relay.lock().unwrap().clone(),
@@ -763,6 +855,78 @@ mod tests {
             .start()
             .await
             .expect("port is released");
+    }
+
+    /// Changes this machine's sound output while it runs, and puts it back.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "uses this machine's audio devices and briefly changes its sound output"]
+    async fn sharing_system_sound_switches_the_output_and_puts_it_back() {
+        let _serial = SERIAL.lock().await;
+
+        let Some(loopback) = audio::list_input_devices()
+            .into_iter()
+            .find(|d| d.to_lowercase().contains("blackhole"))
+        else {
+            eprintln!("skipped: no loopback input device on this machine");
+            return;
+        };
+        let original = audio::default_output_device_name().expect("a sound output");
+        if original == loopback {
+            eprintln!("skipped: the sound output is already the loopback device");
+            return;
+        }
+
+        // Whatever happens below, leave this machine's sound output as it was found.
+        struct PutBack(String);
+        impl Drop for PutBack {
+            fn drop(&mut self) {
+                shutdown();
+                if audio::default_output_device_name().as_deref() != Some(self.0.as_str()) {
+                    let _ = audio::set_system_output_device(&self.0);
+                }
+            }
+        }
+        let _put_back = PutBack(original.clone());
+
+        // Not hosting: nothing to route.
+        assert!(route_system_sound().is_err());
+
+        start_host(None, Some(loopback.clone()), None, false).await.expect("hosting starts");
+        let host = get_status().host.unwrap();
+        assert!(host.can_route_system_sound);
+        assert_eq!(host.system_output.as_deref(), Some(original.as_str()));
+        assert_eq!(host.restore_output, None);
+        // The host keeps playing through the real speakers, by name.
+        assert_eq!(host.output_device, original);
+
+        // "Share this computer's sound"
+        route_system_sound().expect("switches the output");
+        let host = get_status().host.unwrap();
+        assert_eq!(host.system_output.as_deref(), Some(loopback.as_str()));
+        assert_eq!(host.restore_output.as_deref(), Some(original.as_str()));
+
+        // Pressing it again changes nothing and still remembers the original.
+        route_system_sound().expect("already routed");
+        assert_eq!(get_status().host.unwrap().restore_output.as_deref(), Some(original.as_str()));
+
+        // "Switch back"
+        restore_system_sound().expect("switches back");
+        let host = get_status().host.unwrap();
+        assert_eq!(host.system_output.as_deref(), Some(original.as_str()));
+        assert_eq!(host.restore_output, None);
+
+        // Stopping while shared puts the output back by itself.
+        route_system_sound().expect("switches the output");
+        assert_eq!(audio::default_output_device_name().as_deref(), Some(loopback.as_str()));
+        stop_session().await.expect("stops");
+        assert_eq!(audio::default_output_device_name().as_deref(), Some(original.as_str()));
+
+        // So does the app closing while shared.
+        start_host(None, Some(loopback.clone()), None, false).await.expect("hosting starts again");
+        route_system_sound().expect("switches the output");
+        shutdown();
+        assert_eq!(get_status().mode, "idle");
+        assert_eq!(audio::default_output_device_name().as_deref(), Some(original.as_str()));
     }
 
     /// Opens a public tunnel to this machine on bore.pub for a few seconds.

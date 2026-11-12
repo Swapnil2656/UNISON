@@ -16,3 +16,4 @@ serde = { workspace = true }
 uuid = { workspace = true }
 
 [dev-dependencies]
+tracing-subscriber = { workspace = true }

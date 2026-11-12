@@ -9,6 +9,7 @@ pub mod buffer;
 pub mod chunker;
 pub mod capture;
 pub mod scheduler;
+pub mod system_output;
 
 pub use decoder::*;
 pub use player::*;
@@ -16,3 +17,4 @@ pub use buffer::*;
 pub use chunker::*;
 pub use capture::*;
 pub use scheduler::*;
+pub use system_output::*;

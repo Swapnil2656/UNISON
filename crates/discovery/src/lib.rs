@@ -9,7 +9,7 @@ use std::net::{IpAddr, Ipv4Addr};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
-use mdns_sd::{ServiceDaemon, ServiceEvent, ServiceInfo};
+use mdns_sd::{IfKind, ServiceDaemon, ServiceEvent, ServiceInfo};
 use serde::{Deserialize, Serialize};
 use tracing::{debug, info, warn};
 
@@ -124,6 +124,28 @@ pub struct DiscoveredHost {
     pub protocol_version: Option<u8>,
 }
 
+/// Start an mDNS daemon that only uses IPv4.
+///
+/// The host listens on IPv4, so IPv6 answers would be of no use. Leaving
+/// IPv6 on also makes the daemon try every IPv6-only interface the system
+/// has (such as `nan0`/`awdl0` on a Mac), which fails and logs an error
+/// each time it sends.
+fn new_daemon() -> Result<ServiceDaemon> {
+    let daemon = ServiceDaemon::new().context("Failed to start mDNS")?;
+    daemon
+        .disable_interface(IfKind::IPv6)
+        .context("Failed to configure mDNS")?;
+    Ok(daemon)
+}
+
+/// Stop a daemon and wait for it to confirm, so it does not log an error
+/// about having nobody to report to.
+fn shut_down(daemon: &ServiceDaemon) {
+    if let Ok(done) = daemon.shutdown() {
+        let _ = done.recv_timeout(Duration::from_millis(500));
+    }
+}
+
 /// Advertises a hosted session on the local network until dropped.
 pub struct ServiceAdvertiser {
     daemon: ServiceDaemon,
@@ -133,7 +155,7 @@ pub struct ServiceAdvertiser {
 impl ServiceAdvertiser {
     /// Start advertising a session with the given code on `port`.
     pub fn start(code: &str, device_name: &str, port: u16, protocol_version: u8) -> Result<Self> {
-        let daemon = ServiceDaemon::new().context("Failed to start mDNS")?;
+        let daemon = new_daemon()?;
 
         let instance_name = format!("SyncSpeaker-{code}");
         let host_name = format!("syncspeaker-{code}.local.");
@@ -173,7 +195,7 @@ impl Drop for ServiceAdvertiser {
         if let Ok(done) = self.daemon.unregister(&self.fullname) {
             let _ = done.recv_timeout(Duration::from_millis(500));
         }
-        let _ = self.daemon.shutdown();
+        shut_down(&self.daemon);
         info!("mDNS: stopped advertising {}", self.fullname);
     }
 }
@@ -182,7 +204,7 @@ impl Drop for ServiceAdvertiser {
 ///
 /// Blocks for up to `timeout`. Returns `Ok(None)` if no such host answered.
 pub fn find_host(code: &str, timeout: Duration) -> Result<Option<DiscoveredHost>> {
-    let daemon = ServiceDaemon::new().context("Failed to start mDNS")?;
+    let daemon = new_daemon()?;
     let events = daemon
         .browse(SERVICE_TYPE)
         .context("Failed to browse the local network")?;
@@ -229,7 +251,7 @@ pub fn find_host(code: &str, timeout: Duration) -> Result<Option<DiscoveredHost>
     }
 
     let _ = daemon.stop_browse(SERVICE_TYPE);
-    let _ = daemon.shutdown();
+    shut_down(&daemon);
     Ok(found)
 }
 

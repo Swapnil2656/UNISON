@@ -32,8 +32,10 @@ Prefer to pick the code yourself? Type it next to **Start hosting**, then type t
 macOS has no built-in way for an app to hear the system's own sound, so the host needs a loopback audio driver. The free [BlackHole](https://github.com/ExistentialAudio/BlackHole) (2ch) works:
 
 1. Install BlackHole 2ch on the host.
-2. In **System Settings › Sound › Output**, choose **BlackHole 2ch**.
-3. In SyncSpeaker, **Sound to share** is BlackHole 2ch and **Play here through** is your speakers (both are picked automatically).
+2. Press **Start hosting**. **Sound to share** is BlackHole 2ch and **Play here through** is your speakers (both are picked automatically).
+3. On the hosting screen, press **Share this computer's sound**.
+
+That button points the Mac's sound output at BlackHole for you, so there is no need to open System Settings. It is switched back when you stop hosting or quit the app, or straight away with **Switch back** on the same screen. If the app is force-quit or crashes while sharing, the output stays on BlackHole and the Mac seems silent: set it back in **System Settings › Sound › Output**.
 
 The host then hears its own sound through SyncSpeaker, half a second late, exactly in step with the other computers. Do not use a Multi-Output Device that includes the speakers: the host would play everything twice, once immediately and once in sync.
 
@@ -122,6 +124,7 @@ cargo test --workspace
 # Tests that use this machine's network and audio devices (they play only silence)
 cargo test -p syncspeaker-discovery -- --ignored
 cargo test -p syncspeaker-desktop -- --ignored --test-threads=1 --skip internet_option
+# (one of these switches the Mac's sound output to BlackHole for a moment and puts it back)
 ```
 
 To check discovery between two real computers without the app:

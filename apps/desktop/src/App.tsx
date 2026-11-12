@@ -30,6 +30,9 @@ interface HostStatus {
   discovery_error: string | null;
   input_device: string;
   output_device: string;
+  system_output: string | null;
+  can_route_system_sound: boolean;
+  restore_output: string | null;
   level: number;
   silent_ms: number;
   relay: RelayState;
@@ -80,7 +83,7 @@ function App() {
   const [internet, setInternet] = useState(false);
   const [showOptions, setShowOptions] = useState(false);
 
-  const [busy, setBusy] = useState<"host" | "join" | "stop" | null>(null);
+  const [busy, setBusy] = useState<"host" | "join" | "stop" | "route" | null>(null);
   const [error, setError] = useState("");
 
   const refresh = useCallback(async () => {
@@ -114,7 +117,7 @@ function App() {
     return () => clearInterval(timer);
   }, [refresh]);
 
-  const run = async (kind: "host" | "join" | "stop", action: () => Promise<unknown>) => {
+  const run = async (kind: "host" | "join" | "stop" | "route", action: () => Promise<unknown>) => {
     setBusy(kind);
     setError("");
     try {
@@ -146,6 +149,10 @@ function App() {
 
   const stop = () => run("stop", () => invoke("stop_session"));
 
+  // Point this computer's sound at the capture device, or put it back.
+  const routeSound = () => run("route", () => invoke("route_system_sound"));
+  const restoreSound = () => run("route", () => invoke("restore_system_sound"));
+
   const setTrim = async (trimMs: number) => {
     try {
       await invoke("set_sync_trim", { trimMs });
@@ -156,6 +163,8 @@ function App() {
   };
 
   const { host, client } = status;
+  // True when everything this computer plays is going into the capture device.
+  const routed = host !== null && host.system_output === host.input_device;
 
   return (
     <div className="app">
@@ -307,10 +316,29 @@ function App() {
             {host.silent_ms > 3000 && (
               <div className="notice warning">
                 <strong>No sound is reaching SyncSpeaker.</strong>{" "}
-                {isLoopback(host.input_device) ? (
+                {routed ? (
                   <>
-                    Set this Mac's sound output to <strong>{host.input_device}</strong> (System Settings › Sound ›
-                    Output), then play something. You will hear it here through {host.output_device}.
+                    This computer's sound is being shared. Play something — you will hear it here through{" "}
+                    {host.output_device}.
+                  </>
+                ) : host.can_route_system_sound ? (
+                  <>
+                    This computer's sound is going to {host.system_output ?? "another device"}, not to{" "}
+                    <strong>{host.input_device}</strong>, so there is nothing to share yet.
+                    <span className="notice-action">
+                      <button className="connect-btn" onClick={routeSound} disabled={busy !== null}>
+                        {busy === "route" ? "Switching…" : "Share this computer's sound"}
+                      </button>
+                      <small>
+                        Switches the sound output to {host.input_device}. You keep hearing it through{" "}
+                        {host.output_device}, and it switches back when you stop hosting.
+                      </small>
+                    </span>
+                  </>
+                ) : isLoopback(host.input_device) ? (
+                  <>
+                    Set this computer's sound output to <strong>{host.input_device}</strong> in the system sound
+                    settings, then play something. You will hear it here through {host.output_device}.
                   </>
                 ) : (
                   <>Nothing is coming from {host.input_device}. Play something, or pick another sound source.</>
@@ -354,6 +382,24 @@ function App() {
                 <span className="status-label">Playing here through</span>
                 <span className="status-value">{host.output_device}</span>
               </div>
+              {host.can_route_system_sound && (
+                <div className="status-row">
+                  <span className="status-label">This computer's sound goes to</span>
+                  <span className={`status-value ${routed ? "active" : ""}`}>
+                    {routed ? "SyncSpeaker" : (host.system_output ?? "unknown")}
+                    {routed && host.restore_output && (
+                      <button className="row-btn" onClick={restoreSound} disabled={busy !== null}>
+                        Switch back to {host.restore_output}
+                      </button>
+                    )}
+                    {!routed && (
+                      <button className="row-btn" onClick={routeSound} disabled={busy !== null}>
+                        Share it
+                      </button>
+                    )}
+                  </span>
+                </div>
+              )}
               {host.relay.state !== "off" && (
                 <div className="status-row">
                   <span className="status-label">Other networks</span>
