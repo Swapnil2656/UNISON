@@ -104,15 +104,18 @@ pub struct Header {
     pub payload_length: u32,
 }
 
-/// Initial handshake from client to host
+/// Client introduction, sent after the host's `Welcome` banner
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HelloMessage {
     pub device_id: Uuid,
     pub device_name: String,
     pub platform: Platform,
+    /// Session code the user typed. The host rejects the connection if it
+    /// does not match the code of the session it is hosting.
+    pub join_code: String,
 }
 
-/// Host response to client handshake
+/// Host banner, sent as soon as a client connects
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WelcomeMessage {
     pub session_id: Uuid,
@@ -197,6 +200,7 @@ pub mod error_codes {
     pub const UNSUPPORTED_CODEC: u8 = 0x02;
     pub const STREAM_NOT_FOUND: u8 = 0x03;
     pub const INTERNAL_ERROR: u8 = 0x04;
+    pub const INVALID_CODE: u8 = 0x05;
 }
 
 /// All possible protocol messages

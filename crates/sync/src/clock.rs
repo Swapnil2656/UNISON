@@ -13,7 +13,8 @@ use tracing::{debug, warn};
 pub struct SyncMeasurement {
     /// Round-trip time in nanoseconds
     pub rtt_ns: i64,
-    /// Clock offset in nanoseconds (positive = client ahead of host)
+    /// Clock offset in nanoseconds: host clock minus local clock
+    /// (positive = the host's clock is ahead of this device's clock)
     pub offset_ns: i64,
     /// Timestamp when this measurement was taken (local monotonic, nanos)
     pub measured_at_ns: u64,
@@ -38,7 +39,7 @@ pub enum SyncState {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SyncDiagnostics {
     pub state: SyncState,
-    /// Smoothed clock offset in milliseconds
+    /// Smoothed clock offset (host minus local) in milliseconds
     pub offset_ms: f64,
     /// Average RTT in milliseconds
     pub rtt_ms: f64,
@@ -85,13 +86,14 @@ impl ClockSync {
 
     /// Process a four-timestamp exchange result.
     ///
-    /// `t1`: host send time (nanos)
-    /// `t2`: client receive time (nanos)
-    /// `t3`: client send time (nanos)
-    /// `t4`: host receive time (nanos)
+    /// The exchange is started by this device (the client), so:
     ///
-    /// Note: For the client-initiated variant, t1 and t4 are measured by the
-    /// initiator, t2 and t3 by the responder.
+    /// `t1`: local send time (local clock, nanos)
+    /// `t2`: host receive time (host clock, nanos)
+    /// `t3`: host send time (host clock, nanos)
+    /// `t4`: local receive time (local clock, nanos)
+    ///
+    /// The resulting offset is `host clock - local clock`.
     pub fn add_measurement(&mut self, t1: u64, t2: u64, t3: u64, t4: u64) {
         let t1 = t1 as i64;
         let t2 = t2 as i64;
@@ -239,7 +241,7 @@ impl ClockSync {
         }
     }
 
-    /// Get the current smoothed clock offset in nanoseconds
+    /// Get the current smoothed clock offset (host minus local) in nanoseconds
     pub fn offset_ns(&self) -> i64 {
         self.smoothed_offset_ns as i64
     }
@@ -259,14 +261,24 @@ impl ClockSync {
         self.state
     }
 
-    /// Convert a host timestamp (nanoseconds) to the equivalent local timestamp
+    /// True once enough measurements have been collected to trust the offset.
+    /// Audio must not be scheduled before this, or it plays at the wrong time.
+    pub fn is_ready(&self) -> bool {
+        self.initialized && self.measurements.len() >= self.min_measurements
+    }
+
+    /// Convert a host timestamp (nanoseconds) to the equivalent local timestamp.
+    ///
+    /// The offset is `host - local`, so `local = host - offset`.
     pub fn host_to_local(&self, host_time_ns: u64) -> u64 {
-        let offset = self.smoothed_offset_ns as i64;
-        if offset >= 0 {
-            host_time_ns.wrapping_add(offset as u64)
-        } else {
-            host_time_ns.wrapping_sub((-offset) as u64)
-        }
+        let local = host_time_ns as i128 - self.smoothed_offset_ns as i128;
+        local.clamp(0, u64::MAX as i128) as u64
+    }
+
+    /// Convert a local timestamp (nanoseconds) to the equivalent host timestamp
+    pub fn local_to_host(&self, local_time_ns: u64) -> u64 {
+        let host = local_time_ns as i128 + self.smoothed_offset_ns as i128;
+        host.clamp(0, u64::MAX as i128) as u64
     }
 
     /// Get diagnostics for UI display
@@ -328,10 +340,10 @@ mod tests {
 
         // Simulate perfect sync: offset = 0, RTT = 10ms
         for i in 0..10u64 {
-            let t1 = i * 1_000_000_000; // host sends
-            let t2 = t1 + 5_000_000;    // client receives (5ms later)
-            let t3 = t2 + 1_000_000;    // client responds (1ms processing)
-            let t4 = t3 + 5_000_000;    // host receives (5ms later)
+            let t1 = i * 1_000_000_000; // client sends
+            let t2 = t1 + 5_000_000;    // host receives (5ms later)
+            let t3 = t2 + 1_000_000;    // host responds (1ms processing)
+            let t4 = t3 + 5_000_000;    // client receives (5ms later)
             sync.add_measurement(t1, t2, t3, t4);
         }
 
@@ -342,7 +354,7 @@ mod tests {
     #[test]
     fn test_constant_offset() {
         let mut sync = ClockSync::new();
-        let offset = 50_000_000i64; // 50ms offset
+        let offset = 50_000_000i64; // host clock is 50ms ahead of the client
 
         for i in 0..10u64 {
             let t1 = i * 1_000_000_000;
@@ -396,30 +408,58 @@ mod tests {
         assert_eq!(sync.state(), SyncState::Synchronized);
     }
 
-    #[test]
-    fn test_host_to_local_conversion() {
+    /// Simulate a client whose clock differs from the host's by `host_minus_local`
+    /// and run enough exchanges over a symmetric 2ms link to synchronize.
+    fn synced_with_offset(host_minus_local: i64) -> ClockSync {
         let mut sync = ClockSync::new();
-
-        // Set up a known offset
-        let offset = 10_000_000i64; // 10ms
-        for i in 0..10u64 {
-            let t1 = i * 100_000_000;
-            let t2 = (t1 as i64 + offset + 2_000_000) as u64;
-            let t3 = t2 + 500_000;
-            let t4 = (t3 as i64 - offset + 2_000_000) as u64;
-            sync.add_measurement(t1, t2, t3, t4);
+        let base: i64 = 1_000_000_000_000; // keep both clocks comfortably positive
+        for i in 0..10i64 {
+            let t1 = base + i * 100_000_000; // local clock: request sent
+            let t2 = t1 + 2_000_000 + host_minus_local; // host clock: request received
+            let t3 = t2 + 500_000; // host clock: response sent
+            let t4 = t3 - host_minus_local + 2_000_000; // local clock: response received
+            sync.add_measurement(t1 as u64, t2 as u64, t3 as u64, t4 as u64);
         }
+        sync
+    }
 
-        let host_time: u64 = 5_000_000_000; // 5 seconds
+    #[test]
+    fn test_host_to_local_when_host_clock_is_ahead() {
+        // Host clock reads 10ms more than the local clock at the same instant.
+        let sync = synced_with_offset(10_000_000);
+        assert!((sync.offset_ms() - 10.0).abs() < 0.01);
+
+        // So the instant the host calls 5.000s is 4.990s on the local clock.
+        let host_time: u64 = 5_000_000_000;
         let local_time = sync.host_to_local(host_time);
+        assert_eq!(local_time as i64 - host_time as i64, -10_000_000);
+        assert_eq!(sync.local_to_host(local_time), host_time);
+    }
 
-        // local_time should be approximately host_time + offset
-        let diff_ms = (local_time as i64 - host_time as i64) as f64 / 1_000_000.0;
-        assert!(
-            (diff_ms - 10.0).abs() < 5.0,
-            "Expected ~10ms difference, got {}ms",
-            diff_ms
-        );
+    #[test]
+    fn test_host_to_local_when_host_clock_is_behind() {
+        let sync = synced_with_offset(-250_000_000);
+        assert!((sync.offset_ms() + 250.0).abs() < 0.01);
+
+        let host_time: u64 = 5_000_000_000;
+        let local_time = sync.host_to_local(host_time);
+        assert_eq!(local_time as i64 - host_time as i64, 250_000_000);
+    }
+
+    #[test]
+    fn test_not_ready_until_enough_measurements() {
+        let mut sync = ClockSync::new();
+        assert!(!sync.is_ready());
+        for i in 0..4u64 {
+            let t1 = i * 100_000_000;
+            sync.add_measurement(t1, t1 + 5_000_000, t1 + 6_000_000, t1 + 11_000_000);
+        }
+        assert!(!sync.is_ready());
+        let t1 = 4 * 100_000_000;
+        sync.add_measurement(t1, t1 + 5_000_000, t1 + 6_000_000, t1 + 11_000_000);
+        assert!(sync.is_ready());
+        sync.reset();
+        assert!(!sync.is_ready());
     }
 
     #[test]

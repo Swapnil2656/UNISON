@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::collections::VecDeque;
 use anyhow::{Context, Result};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use tracing::{info, warn, error};
+use tracing::{error, info};
 
 /// List all available audio output devices
 pub fn list_output_devices() -> Vec<String> {
@@ -48,6 +48,16 @@ impl Default for AudioConfig {
             channels: 2,
         }
     }
+}
+
+/// How much audio the player keeps queued in its ring buffer, in milliseconds.
+/// Playback speed is nudged to hold this level, which is what absorbs the
+/// difference between the sound card's clock and the stream's clock.
+pub const TARGET_RING_MS: usize = 40;
+
+/// Name of the system's default output device, if there is one
+pub fn default_output_device_name() -> Option<String> {
+    cpal::default_host().default_output_device()?.name().ok()
 }
 
 /// Shared sample buffer between producer (network/file) and consumer (audio callback)
@@ -163,8 +173,9 @@ impl AudioPlayer {
                     let mut pos = fractional_pos.lock().unwrap();
                     let mut last = last_samples.lock().unwrap();
 
-                    // Target buffer size is around 40ms of audio
-                    let target_depth = source_sample_rate * (source_channels as f32) * 0.04;
+                    // Hold the ring at its target depth
+                    let target_depth = source_sample_rate * (source_channels as f32)
+                        * (TARGET_RING_MS as f32 / 1000.0);
                     let current_depth = buf.len() as f32;
                     
                     let error = current_depth - target_depth;
@@ -209,8 +220,8 @@ impl AudioPlayer {
         stream.play().context("Failed to start audio stream")?;
 
         info!(
-            "Audio stream started: {} Hz, {} channels",
-            self.config.sample_rate, self.config.channels
+            "Audio stream started: {} Hz, {} channels (stream is {} Hz, {} channels)",
+            actual_sample_rate, actual_channels, self.config.sample_rate, self.config.channels
         );
 
         self.stream = Some(stream);

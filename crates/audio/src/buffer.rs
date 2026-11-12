@@ -7,6 +7,10 @@ use std::collections::BTreeMap;
 use syncspeaker_protocol::AudioPacket;
 use tracing::{debug, warn};
 
+/// A packet this far behind the last one played is not "late": the stream's
+/// timeline has restarted.
+const STREAM_RESTART_GAP_NS: u64 = 2_000_000_000;
+
 /// Buffer health state
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BufferState {
@@ -85,7 +89,12 @@ impl JitterBuffer {
     pub fn push(&mut self, packet: AudioPacket) {
         // Check if this packet is late (already played past this timestamp)
         if let Some(last_ts) = self.last_played_timestamp {
-            if packet.timestamp <= last_ts {
+            if last_ts.saturating_sub(packet.timestamp) > STREAM_RESTART_GAP_NS {
+                // Far too old to be a straggler: the host restarted its
+                // stream or its clock was set back. Start over from here.
+                debug!(ts = packet.timestamp, "Timeline restarted, resetting buffer");
+                self.clear();
+            } else if packet.timestamp <= last_ts {
                 self.late_drops += 1;
                 warn!(
                     seq = packet.sequence,
@@ -139,6 +148,11 @@ impl JitterBuffer {
     /// Get current buffer state
     pub fn state(&self) -> BufferState {
         self.state
+    }
+
+    /// Record a packet that was popped but came too late to be played
+    pub fn record_late_drop(&mut self) {
+        self.late_drops += 1;
     }
 
     /// Record an underrun event
@@ -252,6 +266,23 @@ mod tests {
 
         let stats = buf.stats();
         assert_eq!(stats.late_drops, 1);
+    }
+
+    #[test]
+    fn test_timeline_restart_is_accepted() {
+        let mut buf = JitterBuffer::new(100, 500, 20);
+
+        // Play something far along the timeline...
+        buf.push(make_packet(500, 3_600_000_000_000));
+        buf.pop();
+
+        // ...then the host starts over from an earlier time.
+        buf.push(make_packet(0, 1_000_000_000));
+
+        let stats = buf.stats();
+        assert_eq!(stats.late_drops, 0);
+        assert_eq!(stats.packet_count, 1);
+        assert_eq!(buf.pop().unwrap().sequence, 0);
     }
 
     #[test]

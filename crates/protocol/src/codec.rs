@@ -93,10 +93,9 @@ fn encode_payload(msg: &Message) -> Result<Vec<u8>, ProtocolError> {
     match msg {
         Message::Hello(hello) => {
             buf.write_all(hello.device_id.as_bytes())?;
-            let name_bytes = hello.device_name.as_bytes();
-            buf.write_u8(name_bytes.len() as u8)?;
-            buf.write_all(name_bytes)?;
+            write_short_str(&mut buf, &hello.device_name)?;
             buf.write_u8(hello.platform as u8)?;
+            write_short_str(&mut buf, &hello.join_code)?;
         }
         Message::Welcome(welcome) => {
             buf.write_all(welcome.session_id.as_bytes())?;
@@ -150,6 +149,25 @@ fn encode_payload(msg: &Message) -> Result<Vec<u8>, ProtocolError> {
     Ok(buf)
 }
 
+/// Write a string prefixed with a one-byte length. Longer strings are cut at
+/// the last character boundary that fits in 255 bytes.
+fn write_short_str(buf: &mut Vec<u8>, s: &str) -> Result<(), ProtocolError> {
+    let mut end = s.len().min(u8::MAX as usize);
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    buf.write_u8(end as u8)?;
+    buf.write_all(&s.as_bytes()[..end])?;
+    Ok(())
+}
+
+fn read_short_str(cursor: &mut Cursor<&[u8]>) -> Result<String, ProtocolError> {
+    let len = cursor.read_u8()? as usize;
+    let mut bytes = vec![0u8; len];
+    cursor.read_exact(&mut bytes)?;
+    String::from_utf8(bytes).map_err(|e| ProtocolError::InvalidPayload(e.to_string()))
+}
+
 fn decode_payload(msg_type: MessageType, payload: &[u8]) -> Result<Message, ProtocolError> {
     let mut cursor = Cursor::new(payload);
 
@@ -159,19 +177,18 @@ fn decode_payload(msg_type: MessageType, payload: &[u8]) -> Result<Message, Prot
             cursor.read_exact(&mut uuid_bytes)?;
             let device_id = uuid::Uuid::from_bytes(uuid_bytes);
 
-            let name_len = cursor.read_u8()? as usize;
-            let mut name_bytes = vec![0u8; name_len];
-            cursor.read_exact(&mut name_bytes)?;
-            let device_name = String::from_utf8(name_bytes)
-                .map_err(|e| ProtocolError::InvalidPayload(e.to_string()))?;
+            let device_name = read_short_str(&mut cursor)?;
 
             let platform = Platform::from_u8(cursor.read_u8()?)
                 .ok_or_else(|| ProtocolError::InvalidPayload("invalid platform".into()))?;
+
+            let join_code = read_short_str(&mut cursor)?;
 
             Ok(Message::Hello(HelloMessage {
                 device_id,
                 device_name,
                 platform,
+                join_code,
             }))
         }
         MessageType::Welcome => {
@@ -263,6 +280,7 @@ mod tests {
             device_id: uuid::Uuid::new_v4(),
             device_name: "TestMac".to_string(),
             platform: Platform::MacOS,
+            join_code: "48213".to_string(),
         });
 
         let encoded = encode(&msg).unwrap();
@@ -273,6 +291,7 @@ mod tests {
             Message::Hello(hello) => {
                 assert_eq!(hello.device_name, "TestMac");
                 assert_eq!(hello.platform, Platform::MacOS);
+                assert_eq!(hello.join_code, "48213");
             }
             _ => panic!("Expected Hello message"),
         }
@@ -307,8 +326,7 @@ mod tests {
     #[test]
     fn test_roundtrip_sync_request() {
         let msg = Message::SyncRequest(SyncRequest {
-            t1: 123456789,
-            sequence: 7,
+            client_send_time: 123456789,
         });
 
         let encoded = encode(&msg).unwrap();
@@ -316,8 +334,7 @@ mod tests {
 
         match decoded {
             Message::SyncRequest(req) => {
-                assert_eq!(req.t1, 123456789);
-                assert_eq!(req.sequence, 7);
+                assert_eq!(req.client_send_time, 123456789);
             }
             _ => panic!("Expected SyncRequest"),
         }
@@ -326,10 +343,9 @@ mod tests {
     #[test]
     fn test_roundtrip_sync_response() {
         let msg = Message::SyncResponse(SyncResponse {
-            t1: 100,
-            t2: 200,
-            t3: 300,
-            sequence: 1,
+            client_send_time: 100,
+            host_recv_time: 200,
+            host_send_time: 300,
         });
 
         let encoded = encode(&msg).unwrap();
@@ -337,12 +353,33 @@ mod tests {
 
         match decoded {
             Message::SyncResponse(resp) => {
-                assert_eq!(resp.t1, 100);
-                assert_eq!(resp.t2, 200);
-                assert_eq!(resp.t3, 300);
-                assert_eq!(resp.sequence, 1);
+                assert_eq!(resp.client_send_time, 100);
+                assert_eq!(resp.host_recv_time, 200);
+                assert_eq!(resp.host_send_time, 300);
             }
             _ => panic!("Expected SyncResponse"),
+        }
+    }
+
+    #[test]
+    fn test_long_device_name_is_truncated_not_corrupted() {
+        let msg = Message::Hello(HelloMessage {
+            device_id: uuid::Uuid::new_v4(),
+            device_name: "é".repeat(200), // 400 bytes, more than fits in one length byte
+            platform: Platform::MacOS,
+            join_code: "48213".to_string(),
+        });
+
+        let encoded = encode(&msg).unwrap();
+        let (decoded, consumed) = decode(&encoded).unwrap();
+        assert_eq!(consumed, encoded.len());
+
+        match decoded {
+            Message::Hello(hello) => {
+                assert_eq!(hello.device_name, "é".repeat(127));
+                assert_eq!(hello.join_code, "48213");
+            }
+            _ => panic!("Expected Hello message"),
         }
     }
 

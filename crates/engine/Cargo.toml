@@ -1,0 +1,18 @@
+[package]
+name = "syncspeaker-engine"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "SyncSpeaker session pipelines - ties capture, network, clock sync and playout together"
+
+[dependencies]
+syncspeaker-protocol = { workspace = true }
+syncspeaker-audio = { workspace = true }
+syncspeaker-sync = { workspace = true }
+syncspeaker-network = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+serde = { workspace = true }
+
+[dev-dependencies]

@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<!-- Capturing from any input device, including a loopback device such as BlackHole -->
+	<key>NSMicrophoneUsageDescription</key>
+	<string>SyncSpeaker captures this computer's sound so it can be played in sync on your other computers.</string>
+	<!-- Finding and connecting to the other computer on the same network -->
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>SyncSpeaker finds and connects to your other computers on this network.</string>
+	<key>NSBonjourServices</key>
+	<array>
+		<string>_syncspeaker._tcp</string>
+	</array>
+</dict>
+</plist>

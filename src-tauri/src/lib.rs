@@ -26,12 +26,38 @@ pub fn run() {
             commands::get_app_info,
             commands::list_audio_devices,
             commands::start_host,
-            commands::stop_host,
-            commands::connect_client,
-            commands::disconnect_client,
+            commands::join_session,
+            commands::stop_session,
+            commands::route_system_sound,
+            commands::restore_system_sound,
+            commands::set_sync_trim,
             commands::get_status,
-            commands::get_sync_diagnostics,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running SyncSpeaker");
+        .setup(|_app| {
+            // Quitting from the terminal (Ctrl-C) or being asked to terminate
+            // must tidy up too, or a switched sound output would stay switched.
+            #[cfg(unix)]
+            tauri::async_runtime::spawn(async {
+                use tokio::signal::unix::{signal, SignalKind};
+                let (Ok(mut interrupt), Ok(mut terminate)) =
+                    (signal(SignalKind::interrupt()), signal(SignalKind::terminate()))
+                else {
+                    return;
+                };
+                tokio::select! {
+                    _ = interrupt.recv() => {}
+                    _ = terminate.recv() => {}
+                }
+                commands::shutdown();
+                std::process::exit(0);
+            });
+            Ok(())
+        })
+        .build(tauri::generate_context!())
+        .expect("error while running SyncSpeaker")
+        .run(|_app, event| {
+            if let tauri::RunEvent::Exit = event {
+                commands::shutdown();
+            }
+        });
 }

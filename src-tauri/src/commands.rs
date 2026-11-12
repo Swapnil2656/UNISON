@@ -1,529 +1,1064 @@
 //! Tauri commands — the bridge between the React UI and the Rust core engine.
+//!
+//! The app is in exactly one of three modes: idle, hosting a session, or
+//! joined to one. A session is a single value; dropping it stops every
+//! thread, task and network service that belongs to it.
 
-use serde::{Deserialize, Serialize};
+use std::sync::mpsc as std_mpsc;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
-use std::sync::{Mutex, OnceLock};
+use serde::Serialize;
+use syncspeaker_audio as audio;
+use syncspeaker_discovery::{self as discovery, JoinTarget};
+use syncspeaker_engine::{ClientPipeline, ClientSnapshot, HostPipeline, LocalClock};
+use syncspeaker_network::{self as network, ConnectError, Connection, StreamClient, StreamServer};
+use syncspeaker_protocol as proto;
+use tokio::task::JoinHandle;
 
-static STOP_HOST_TX: OnceLock<Mutex<Option<std::sync::mpsc::Sender<()>>>> = OnceLock::new();
-static STOP_CLIENT_TX: OnceLock<Mutex<Option<std::sync::mpsc::Sender<()>>>> = OnceLock::new();
-static GLOBAL_SYNC: OnceLock<std::sync::Arc<tokio::sync::RwLock<syncspeaker_sync::ClockSync>>> = OnceLock::new();
-static GLOBAL_JITTER: OnceLock<std::sync::Arc<std::sync::Mutex<syncspeaker_audio::JitterBuffer>>> = OnceLock::new();
-static ACTIVE_SERVER: OnceLock<Mutex<Option<syncspeaker_network::StreamServer>>> = OnceLock::new();
-static TUNNEL_PROCESS: OnceLock<Mutex<Option<std::process::Child>>> = OnceLock::new();
+/// Public relay used when the two computers are not on the same network
+const RELAY_HOST: &str = "bore.pub";
+
+/// How long a client looks for the host on the local network
+const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(4);
+
+/// How long to wait for an audio device to open
+const DEVICE_TIMEOUT: Duration = Duration::from_secs(10);
+
+// ─────────────────────────────────────────────────────────────────────────
+// Session state
+// ─────────────────────────────────────────────────────────────────────────
+
+enum Session {
+    Idle,
+    /// A start or join is in progress
+    Starting,
+    Host(HostSession),
+    Client(ClientSession),
+}
+
+static SESSION: Mutex<Session> = Mutex::new(Session::Idle);
+
+/// Claims the session slot while a start/join is in progress and gives it
+/// back if that fails, so a failed attempt never leaves the app stuck.
+struct StartGuard {
+    committed: bool,
+}
+
+impl StartGuard {
+    fn claim() -> Result<Self, String> {
+        let mut session = SESSION.lock().unwrap();
+        match *session {
+            Session::Idle => {
+                *session = Session::Starting;
+                Ok(Self { committed: false })
+            }
+            Session::Starting => Err("Already starting, one moment…".into()),
+            Session::Host(_) => Err("This computer is already hosting a session.".into()),
+            Session::Client(_) => Err("This computer has already joined a session.".into()),
+        }
+    }
+
+    fn commit(mut self, session: Session) {
+        *SESSION.lock().unwrap() = session;
+        self.committed = true;
+    }
+}
+
+impl Drop for StartGuard {
+    fn drop(&mut self) {
+        if !self.committed {
+            *SESSION.lock().unwrap() = Session::Idle;
+        }
+    }
+}
+
+/// State of the optional internet relay
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+enum RelayState {
+    /// Not requested: the session is only reachable on the local network
+    Off,
+    Connecting,
+    /// The session code also works from other networks
+    Active,
+    Failed { reason: String },
+}
+
+struct HostSession {
+    code: String,
+    server: Arc<StreamServer>,
+    /// Keeps the session visible on the local network; `None` if that failed
+    advertiser: Option<discovery::ServiceAdvertiser>,
+    discovery_error: Option<String>,
+    lan_addresses: Vec<String>,
+    input_device: String,
+    output_device: String,
+    /// Whether the capture device can also be the system's sound output
+    /// (true for loopback devices such as BlackHole, false for microphones)
+    can_route_system_sound: bool,
+    /// The system sound output to put back when hosting stops, if this
+    /// session changed it
+    restore_output: Option<String>,
+    capture: Arc<audio::CaptureStats>,
+    started_ns: u64,
+    relay: Arc<Mutex<RelayState>>,
+    relay_task: Option<JoinHandle<()>>,
+    _pipeline: HostPipeline,
+    // Dropping these ends the audio threads.
+    _stop_capture: std_mpsc::Sender<()>,
+    _stop_player: std_mpsc::Sender<()>,
+}
+
+impl HostSession {
+    /// Send everything this computer plays into the capture device, by
+    /// making it the system's sound output. Remembers what to put back.
+    fn route_system_sound(&mut self) -> Result<(), String> {
+        if !self.can_route_system_sound {
+            return Err(format!(
+                "'{}' cannot be used as a sound output. To share everything this computer plays, \
+                 pick a loopback device such as BlackHole as the sound to share.",
+                self.input_device
+            ));
+        }
+        let current = audio::default_output_device_name();
+        if current.as_deref() == Some(self.input_device.as_str()) {
+            return Ok(()); // already routed
+        }
+        audio::set_system_output_device(&self.input_device).map_err(|e| format!("{e:#}"))?;
+        // Keep the first one remembered: that is the user's own choice.
+        if self.restore_output.is_none() {
+            self.restore_output = current;
+        }
+        tracing::info!("System sound output switched to {}", self.input_device);
+        Ok(())
+    }
+
+    /// Undo `route_system_sound`. Does nothing if this session did not
+    /// switch the output, or if it has been changed again since.
+    fn restore_system_sound(&mut self) {
+        let Some(original) = self.restore_output.take() else {
+            return;
+        };
+        if audio::default_output_device_name().as_deref() != Some(self.input_device.as_str()) {
+            return; // changed by the user in the meantime: leave their choice alone
+        }
+        match audio::set_system_output_device(&original) {
+            Ok(()) => tracing::info!("System sound output switched back to {}", original),
+            Err(e) => tracing::warn!("Could not switch the sound output back to {}: {e:#}", original),
+        }
+    }
+}
+
+impl Drop for HostSession {
+    fn drop(&mut self) {
+        self.restore_system_sound();
+        self.server.stop();
+        if let Some(task) = self.relay_task.take() {
+            task.abort();
+        }
+        tracing::info!("Host session {} stopped", self.code);
+    }
+}
+
+struct ClientSession {
+    code: String,
+    host_name: String,
+    /// How the host was reached, for display
+    route: String,
+    output_device: String,
+    pipeline: ClientPipeline,
+    _stop_player: std_mpsc::Sender<()>,
+}
+
+// ─────────────────────────────────────────────────────────────────────────
+// Audio threads (cpal streams must stay on the thread that created them)
+// ─────────────────────────────────────────────────────────────────────────
+
+/// Start playback on `output_device` (None = system default).
+/// Returns the ring buffer to feed and a handle that stops playback when dropped.
+fn spawn_player(
+    output_device: Option<String>,
+) -> Result<(audio::SharedSampleBuffer, std_mpsc::Sender<()>), String> {
+    let (ready_tx, ready_rx) = std_mpsc::channel();
+    let (stop_tx, stop_rx) = std_mpsc::channel::<()>();
+
+    std::thread::spawn(move || {
+        let config = audio::AudioConfig::default();
+        let mut player = match output_device {
+            Some(device) => audio::AudioPlayer::new_with_device(config, device),
+            None => audio::AudioPlayer::new(config),
+        };
+        match player.start() {
+            Ok(()) => {
+                let _ = ready_tx.send(Ok(player.buffer()));
+                let _ = stop_rx.recv(); // returns when the session is dropped
+                player.stop();
+            }
+            Err(e) => {
+                let _ = ready_tx.send(Err(format!("{e:#}")));
+            }
+        }
+    });
+
+    let buffer = ready_rx
+        .recv_timeout(DEVICE_TIMEOUT)
+        .map_err(|_| "The audio output device did not respond.".to_string())?
+        .map_err(|e| format!("Could not start audio output: {e}"))?;
+    Ok((buffer, stop_tx))
+}
+
+/// Start capturing from `input_device` (None = system default).
+fn spawn_capture(
+    input_device: Option<String>,
+    packet_tx: tokio::sync::mpsc::UnboundedSender<proto::AudioPacket>,
+) -> Result<(Arc<audio::CaptureStats>, std_mpsc::Sender<()>), String> {
+    let (ready_tx, ready_rx) = std_mpsc::channel();
+    let (stop_tx, stop_rx) = std_mpsc::channel::<()>();
+
+    std::thread::spawn(move || {
+        let delay_ns = proto::PLAYOUT_DELAY_MS * 1_000_000;
+        let mut capture = audio::AudioCapture::new(input_device, delay_ns, packet_tx);
+        match capture.start() {
+            Ok(()) => {
+                let _ = ready_tx.send(Ok(capture.stats()));
+                let _ = stop_rx.recv(); // returns when the session is dropped
+                capture.stop();
+            }
+            Err(e) => {
+                let _ = ready_tx.send(Err(format!("{e:#}")));
+            }
+        }
+    });
+
+    let stats = ready_rx
+        .recv_timeout(DEVICE_TIMEOUT)
+        .map_err(|_| "The audio input device did not respond.".to_string())?
+        .map_err(|e| format!("Could not start audio capture: {e}"))?;
+    Ok((stats, stop_tx))
+}
+
+fn device_name() -> String {
+    let name = gethostname::gethostname().to_string_lossy().to_string();
+    name.trim_end_matches(".local").to_string()
+}
+
+/// This computer's IPv4 addresses on the local network
+fn lan_addresses() -> Vec<String> {
+    let mut addresses: Vec<String> = local_ip_address::list_afinet_netifas()
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|(_, ip)| match ip {
+            std::net::IpAddr::V4(v4) if !v4.is_loopback() && !v4.is_link_local() => {
+                Some(v4.to_string())
+            }
+            _ => None,
+        })
+        .collect();
+    addresses.sort();
+    addresses.dedup();
+    addresses
+}
+
+// ─────────────────────────────────────────────────────────────────────────
+// Commands
+// ─────────────────────────────────────────────────────────────────────────
 
 /// Application info returned to the frontend
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Serialize)]
 pub struct AppInfo {
     pub version: String,
     pub platform: String,
     pub protocol_version: u8,
+    pub device_name: String,
 }
 
-/// Status response for the frontend
-#[derive(Debug, Serialize, Deserialize)]
-pub struct AppStatus {
-    pub mode: String, // "idle", "host", "client"
-    pub is_playing: bool,
-    pub connected_clients: usize,
-    pub message: String,
-}
-
-/// Get application info
 #[tauri::command]
 pub fn get_app_info() -> AppInfo {
     AppInfo {
         version: env!("CARGO_PKG_VERSION").to_string(),
         platform: std::env::consts::OS.to_string(),
-        protocol_version: syncspeaker_protocol::PROTOCOL_VERSION,
+        protocol_version: proto::PROTOCOL_VERSION,
+        device_name: device_name(),
     }
 }
 
 /// List available audio devices (input and output)
 #[tauri::command]
-pub fn list_audio_devices() -> Result<serde_json::Value, String> {
-    let input_devices = syncspeaker_audio::list_input_devices();
-    let output_devices = syncspeaker_audio::list_output_devices();
-    
-    Ok(serde_json::json!({
-        "input": input_devices,
-        "output": output_devices
-    }))
+pub fn list_audio_devices() -> serde_json::Value {
+    serde_json::json!({
+        "input": audio::list_input_devices(),
+        "output": audio::list_output_devices(),
+        "default_input": audio::default_input_device_name(),
+        "default_output": audio::default_output_device_name(),
+    })
 }
 
-/// Start hosting (capture system audio and stream it)
+/// Host a session: capture audio on this computer and stream it to every
+/// computer that joins with the session code.
+///
+/// `code`: a code chosen by the user, or `None` to generate one.
+/// `internet`: also make the session reachable from other networks through
+/// the public relay.
 #[tauri::command]
-pub async fn start_host(input_device: Option<String>, output_device: Option<String>) -> Result<String, String> {
-    tracing::info!("Starting host with LIVE system audio capture");
-    tracing::info!("Input device: {:?}, Output device: {:?}", input_device, output_device);
+pub async fn start_host(
+    code: Option<String>,
+    input_device: Option<String>,
+    output_device: Option<String>,
+    internet: bool,
+) -> Result<String, String> {
+    let guard = StartGuard::claim()?;
 
-    let audio_config = syncspeaker_audio::AudioConfig::default();
-
-    // Start the network server
-    let server = syncspeaker_network::StreamServer::new(None);
-    let addr = server.start().await.map_err(|e| format!("Failed to start server: {}", e))?;
-
-    // Store server in global state
-    ACTIVE_SERVER.get_or_init(|| Mutex::new(None)).lock().unwrap().replace(server);
-
-    // Set up local playback on a SPECIFIC output device (for monitoring)
-    let (buffer_tx, buffer_rx) = std::sync::mpsc::channel();
-    let (stop_tx, stop_rx) = std::sync::mpsc::channel();
-    
-    let audio_config_clone = audio_config.clone();
-    let output_device_clone = output_device.clone();
-    std::thread::spawn(move || {
-        let mut player = if let Some(dev) = output_device_clone {
-            syncspeaker_audio::AudioPlayer::new_with_device(audio_config_clone, dev)
-        } else {
-            syncspeaker_audio::AudioPlayer::new(audio_config_clone)
-        };
-        let _ = buffer_tx.send(player.buffer());
-        if let Err(e) = player.start() {
-            tracing::error!("Failed to start audio player: {}", e);
-            return;
-        }
-        // Block until stop is requested
-        let _ = stop_rx.recv();
-        player.stop();
-    });
-    
-    let buffer = buffer_rx.recv().unwrap();
-    STOP_HOST_TX.get_or_init(|| Mutex::new(None)).lock().unwrap().replace(stop_tx);
-
-    let jitter = std::sync::Arc::new(std::sync::Mutex::new(syncspeaker_audio::JitterBuffer::new(0, 5000, 20)));
-
-    // Scheduler task for Host (playback locally)
-    let jitter_clone = jitter.clone();
-    let buffer_clone = buffer.clone();
-    tokio::spawn(async move {
-        loop {
-            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos() as u64;
-            
-            let mut popped = false;
-            {
-                let mut jb = jitter_clone.lock().unwrap();
-                while let Some(ts) = jb.peek_timestamp() {
-                    if now >= ts {
-                        if let Some(packet) = jb.pop() {
-                            let mut buf = buffer_clone.lock().unwrap();
-                            buf.extend(packet.samples.iter());
-                        }
-                        popped = true;
-                    } else {
-                        break;
-                    }
-                }
-            }
-            if !popped {
-                tokio::time::sleep(std::time::Duration::from_millis(2)).await;
-            }
-        }
-    });
-
-    // Start Live Audio Capture
-    let (packet_tx, mut packet_rx) = tokio::sync::mpsc::unbounded_channel();
-    
-    std::thread::spawn(move || {
-        let mut capture = if let Some(dev) = input_device {
-            syncspeaker_audio::AudioCapture::new_with_device(audio_config, packet_tx, dev)
-        } else {
-            syncspeaker_audio::AudioCapture::new(audio_config, packet_tx)
-        };
-        if let Err(e) = capture.start() {
-            tracing::error!("Failed to start live capture: {}", e);
-            return;
-        }
-        // Run indefinitely (stops when host stops and channel closes)
-        loop {
-            std::thread::sleep(std::time::Duration::from_secs(1));
-        }
-    });
-
-    // Process and broadcast captured packets
-    tokio::spawn(async move {
-        tracing::info!("Listening for live audio packets...");
-        while let Some(packet) = packet_rx.recv().await {
-            // Push to local jitter buffer
-            {
-                let mut jb = jitter.lock().unwrap();
-                jb.push(packet.clone());
-            }
-
-            // Broadcast to network clients
-            if let Some(m) = ACTIVE_SERVER.get() {
-                if let Some(server) = m.lock().unwrap().as_ref() {
-                    if let Err(e) = server.broadcast_audio(&packet) {
-                        tracing::warn!("Broadcast error: {}", e);
-                    }
-                }
-            }
-        }
-        tracing::info!("Live audio broadcast stopped");
-    });
-
-    // Get local IPs
-    let mut ips = Vec::new();
-    if let Ok(interfaces) = local_ip_address::list_afinet_netifas() {
-        for (_name, ip) in interfaces {
-            if ip.is_loopback() { continue; }
-            if ip.is_ipv4() {
-                ips.push(format!("IPv4: {}", ip));
-            } else if ip.is_ipv6() {
-                ips.push(format!("IPv6: [{}]", ip));
-            }
-        }
-    }
-    let ips_str = if ips.is_empty() { "Unknown IP".to_string() } else { ips.join(", ") };
-
-    // Try to spawn bore for a public join code
-    let mut join_code = None;
-    
-    let bore_path = format!("{}/.cargo/bin/bore", std::env::var("HOME").unwrap_or_default());
-    let mut bore_missing = false;
-    
-    if !std::path::Path::new(&bore_path).exists() {
-        bore_missing = true;
-        tracing::warn!("bore-cli not found at {}", bore_path);
-    } else if let Ok(mut child) = std::process::Command::new(&bore_path)
-        .args(["local", &syncspeaker_network::DEFAULT_PORT.to_string(), "--to", "bore.pub"])
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-    {
-        let (tx, rx) = std::sync::mpsc::channel();
-        
-        let tx1 = tx.clone();
-        if let Some(stdout) = child.stdout.take() {
-            std::thread::spawn(move || {
-                use std::io::BufRead;
-                let reader = std::io::BufReader::new(stdout);
-                for line in reader.lines().flatten() {
-                    tracing::info!("bore stdout: {}", line);
-                    if let Some(idx) = line.find("listening at bore.pub:") {
-                        let port_str = &line[idx + 22..];
-                        let port: String = port_str.chars().filter(|c| c.is_ascii_digit()).collect();
-                        let _ = tx1.send(port);
-                        break;
-                    }
-                }
-            });
-        }
-        
-        let tx2 = tx.clone();
-        if let Some(stderr) = child.stderr.take() {
-            std::thread::spawn(move || {
-                use std::io::BufRead;
-                let reader = std::io::BufReader::new(stderr);
-                for line in reader.lines().flatten() {
-                    tracing::info!("bore stderr: {}", line);
-                    if let Some(idx) = line.find("listening at bore.pub:") {
-                        let port_str = &line[idx + 22..];
-                        let port: String = port_str.chars().filter(|c| c.is_ascii_digit()).collect();
-                        let _ = tx2.send(port);
-                        break;
-                    }
-                }
-            });
-        }
-
-        if let Ok(port) = rx.recv_timeout(std::time::Duration::from_secs(8)) {
-            join_code = Some(port);
-        }
-        
-        // Save the process so we can kill it later
-        if let Some(m) = TUNNEL_PROCESS.get() {
-            *m.lock().unwrap() = Some(child);
-        } else {
-            let _ = TUNNEL_PROCESS.set(Mutex::new(Some(child)));
-        }
-    }
-
-    let relay_msg = if let Some(code) = join_code {
-        format!("Public Join Code: {}\n\nLocal IPs:\n{}", code, ips_str)
-    } else if bore_missing {
-        format!("WARNING: bore-cli is not installed on this Mac!\nRun 'cargo install bore-cli' to enable Join Codes.\n\nLocal IPs:\n{}", ips_str)
-    } else {
-        format!("Failed to generate Join Code (timeout)\n\nLocal IPs:\n{}", ips_str)
+    let custom_code = match code.as_deref().map(str::trim).filter(|c| !c.is_empty()) {
+        Some(typed) => Some(
+            discovery::normalize_code(typed)
+                .ok_or_else(|| "A session code must be 4 to 8 digits.".to_string())?,
+        ),
+        None => None,
     };
 
-    Ok(format!(
-        "Host started (Live Capture)!\n{}",
-        relay_msg
+    // Playing the capture device's own audio back into it would loop forever.
+    let input_name = input_device.clone().or_else(audio::default_input_device_name);
+    let output_name = output_device.clone().or_else(audio::default_output_device_name);
+    if input_name.is_some() && input_name == output_name {
+        return Err(format!(
+            "'{}' is selected as both the capture source and the output. \
+             That would feed the sound back into itself — choose your speakers as the output.",
+            input_name.unwrap_or_default()
+        ));
+    }
+
+    // With the relay, the code doubles as the relay's public port, so it has
+    // to be settled before anything is advertised under that code.
+    let relay = Arc::new(Mutex::new(RelayState::Off));
+    let (code, relay_client) = if internet {
+        open_relay(custom_code, &relay).await
+    } else {
+        (custom_code.unwrap_or_else(discovery::generate_code), None)
+    };
+
+    let server = Arc::new(StreamServer::new(None, code.clone()));
+    server.start().await.map_err(|e| format!("{e:#}"))?;
+
+    // Open the output by name rather than as "the default": the default is
+    // about to be pointed at the capture device.
+    let (monitor, stop_player) = spawn_player(output_name.clone())?;
+    let (packet_tx, packet_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (capture, stop_capture) = spawn_capture(input_device, packet_tx)?;
+    let pipeline = HostPipeline::start(server.clone(), packet_rx, Some(monitor));
+
+    // Make the session findable by its code on the local network.
+    let advertised = {
+        let code = code.clone();
+        tokio::task::spawn_blocking(move || {
+            discovery::ServiceAdvertiser::start(
+                &code,
+                &device_name(),
+                network::DEFAULT_PORT,
+                proto::PROTOCOL_VERSION,
+            )
+        })
+        .await
+        .map_err(|e| e.to_string())?
+    };
+    let (advertiser, discovery_error) = match advertised {
+        Ok(advertiser) => (Some(advertiser), None),
+        Err(e) => {
+            tracing::warn!("Could not advertise the session: {e:#}");
+            (None, Some(format!("{e:#}")))
+        }
+    };
+
+    let relay_task = relay_client.map(|client| {
+        let relay = relay.clone();
+        tokio::spawn(async move {
+            let reason = match client.listen().await {
+                Ok(()) => "The relay closed the connection.".to_string(),
+                Err(e) => format!("{e:#}"),
+            };
+            *relay.lock().unwrap() = RelayState::Failed { reason };
+        })
+    });
+
+    tracing::info!("Hosting session {}", code);
+    guard.commit(Session::Host(HostSession {
+        code: code.clone(),
+        server,
+        advertiser,
+        discovery_error,
+        lan_addresses: lan_addresses(),
+        can_route_system_sound: audio::can_set_system_output_device()
+            && input_name
+                .as_ref()
+                .is_some_and(|input| audio::list_output_devices().contains(input)),
+        restore_output: None,
+        input_device: input_name.unwrap_or_else(|| "System default".into()),
+        output_device: output_name.unwrap_or_else(|| "System default".into()),
+        capture,
+        started_ns: proto::now_ns(),
+        relay,
+        relay_task,
+        _pipeline: pipeline,
+        _stop_capture: stop_capture,
+        _stop_player: stop_player,
+    }));
+
+    Ok(code)
+}
+
+/// Open the public relay, choosing the session code so that it is also the
+/// relay's public port. Returns the code to use and the live relay
+/// connection, if one could be made. Failure is recorded in `state`; the
+/// session then simply stays local.
+async fn open_relay(
+    custom_code: Option<String>,
+    state: &Arc<Mutex<RelayState>>,
+) -> (String, Option<bore_cli::client::Client>) {
+    *state.lock().unwrap() = RelayState::Connecting;
+    let generated = custom_code.is_none();
+    let mut failure = String::new();
+
+    // A generated code can simply be re-rolled if its port is taken on the relay.
+    for _ in 0..if generated { 5 } else { 1 } {
+        let code = custom_code.clone().unwrap_or_else(discovery::generate_code);
+        let Some(port) = discovery::code_as_port(&code) else {
+            *state.lock().unwrap() = RelayState::Failed {
+                reason: "To be reachable over the internet the code must be a number from 1024 to 65535.".into(),
+            };
+            return (code, None);
+        };
+
+        let attempt = tokio::time::timeout(
+            Duration::from_secs(8),
+            bore_cli::client::Client::new("127.0.0.1", network::DEFAULT_PORT, RELAY_HOST, port, None),
+        )
+        .await;
+        match attempt {
+            Ok(Ok(client)) => {
+                *state.lock().unwrap() = RelayState::Active;
+                return (code, Some(client));
+            }
+            Ok(Err(e)) => {
+                failure = format!("{e:#}");
+                tracing::warn!("Relay refused port {port}: {failure}");
+                if !failure.contains("in use") {
+                    break; // not a port clash: retrying will not help
+                }
+            }
+            Err(_) => {
+                failure = format!("{RELAY_HOST} did not respond.");
+                break;
+            }
+        }
+    }
+
+    *state.lock().unwrap() = RelayState::Failed { reason: failure };
+    (custom_code.unwrap_or_else(discovery::generate_code), None)
+}
+
+/// Join a session with its code and play its audio on this computer.
+///
+/// `input` is what the user typed: the session code, or `CODE@ADDRESS` to
+/// skip discovery.
+#[tauri::command]
+pub async fn join_session(input: String, output_device: Option<String>) -> Result<String, String> {
+    let target = discovery::parse_join_input(&input)?;
+    let guard = StartGuard::claim()?;
+
+    let client = StreamClient::new(device_name());
+    let joined = reach_host(&client, &target).await?;
+
+    let output_name = output_device.clone().or_else(audio::default_output_device_name);
+    let (ring, stop_player) = spawn_player(output_device)?;
+    let pipeline = ClientPipeline::start(joined.connection, ring, LocalClock::system());
+
+    tracing::info!("Joined session {} via {}", target.code(), joined.route);
+    let summary = format!("Joined {} ({})", joined.host_name, joined.route);
+    guard.commit(Session::Client(ClientSession {
+        code: target.code().to_string(),
+        host_name: joined.host_name,
+        route: joined.route,
+        output_device: output_name.unwrap_or_else(|| "System default".into()),
+        pipeline,
+        _stop_player: stop_player,
+    }));
+
+    Ok(summary)
+}
+
+struct Joined {
+    connection: Connection,
+    host_name: String,
+    route: String,
+}
+
+/// Find the host for a join target and connect to it.
+async fn reach_host(client: &StreamClient, target: &JoinTarget) -> Result<Joined, String> {
+    let code = target.code().to_string();
+
+    if let JoinTarget::Direct { host, port, .. } = target {
+        let port = port.unwrap_or(network::DEFAULT_PORT);
+        return match client.connect(host, port, &code).await {
+            Ok(connection) => Ok(Joined {
+                connection,
+                host_name: host.clone(),
+                route: format!("direct to {host}"),
+            }),
+            Err(e) => Err(explain(&e, &code)),
+        };
+    }
+
+    // 1. Same network: find the host by its code.
+    let found = {
+        let code = code.clone();
+        tokio::task::spawn_blocking(move || discovery::find_host(&code, DISCOVERY_TIMEOUT))
+            .await
+            .map_err(|e| e.to_string())?
+    };
+    let discovery_note = match found {
+        Ok(Some(host)) => {
+            let mut last_error = None;
+            for address in &host.addresses {
+                match client.connect(&address.to_string(), host.port, &code).await {
+                    Ok(connection) => {
+                        return Ok(Joined {
+                            connection,
+                            host_name: host.name.clone(),
+                            route: format!("local network, {address}"),
+                        })
+                    }
+                    Err(e) if e.should_try_next_address() => last_error = Some(e),
+                    Err(e) => return Err(explain(&e, &code)),
+                }
+            }
+            // Found but not connectable: almost always the host's firewall.
+            let tried: Vec<String> = host.addresses.iter().map(|a| a.to_string()).collect();
+            return Err(format!(
+                "Found '{}' on this network but could not connect to it at {} ({}). \
+                 On the host computer, allow SyncSpeaker to accept incoming connections \
+                 (System Settings › Network › Firewall) and try again.",
+                host.name,
+                tried.join(", "),
+                last_error.map(|e| e.to_string()).unwrap_or_default(),
+            ));
+        }
+        Ok(None) => String::new(),
+        Err(e) => {
+            tracing::warn!("Local network search failed: {e:#}");
+            format!(" (The local network search itself failed: {e:#}.)")
+        }
+    };
+
+    // 2. Different networks: the host may have opened the session on the relay.
+    if let Some(port) = discovery::code_as_port(&code) {
+        match client.connect(RELAY_HOST, port, &code).await {
+            Ok(connection) => {
+                return Ok(Joined {
+                    connection,
+                    host_name: "Remote host".into(),
+                    route: "internet relay".into(),
+                })
+            }
+            Err(e) if e.should_try_next_address() => {}
+            Err(e) => return Err(explain(&e, &code)),
+        }
+    }
+
+    Err(format!(
+        "No session with code {code} was found.{discovery_note} Check that the other computer is hosting and shows \
+         this code, and that both computers are on the same Wi-Fi network. If this network blocks device \
+         discovery, type the code followed by the host's address, like {code}@192.168.1.20."
     ))
 }
 
-/// Stop hosting
-#[tauri::command]
-pub fn stop_host() -> Result<String, String> {
-    tracing::info!("Stopping host");
-    if let Some(m) = STOP_HOST_TX.get() {
-        if let Some(tx) = m.lock().unwrap().take() {
-            let _ = tx.send(());
+fn explain(error: &ConnectError, code: &str) -> String {
+    match error {
+        ConnectError::Rejected(_) => {
+            format!("The host did not accept code {code}. Check the code shown on the host computer.")
+        }
+        other => {
+            let mut text = other.to_string();
+            if let Some(first) = text.get(..1) {
+                text = first.to_uppercase() + &text[1..];
+            }
+            format!("{text}.")
         }
     }
-    if let Some(m) = ACTIVE_SERVER.get() {
-        m.lock().unwrap().take();
-    }
-    if let Some(m) = TUNNEL_PROCESS.get() {
-        if let Some(mut child) = m.lock().unwrap().take() {
-            let _ = child.kill();
-        }
-    }
-    Ok("Host stopped".to_string())
 }
 
-/// Connect to a host as a client
+/// Stop hosting or leave the session.
 #[tauri::command]
-pub async fn connect_client(host: String, port: Option<u16>, output_device: Option<String>) -> Result<String, String> {
-    let host = host.trim().to_string();
-    
-    // Auto-detect if user just typed the 5-digit bore.pub join code
-    let (actual_host, actual_port) = if host.chars().all(|c| c.is_ascii_digit()) && !host.is_empty() {
-        ("bore.pub".to_string(), host.parse::<u16>().unwrap_or(syncspeaker_network::DEFAULT_PORT))
-    } else if host.contains(':') {
-        let parts: Vec<&str> = host.split(':').collect();
-        let p = parts.get(1).and_then(|p| p.parse::<u16>().ok()).unwrap_or(syncspeaker_network::DEFAULT_PORT);
-        (parts[0].to_string(), p)
-    } else if host.contains('.') && !host.contains("bore") {
-        // Direct IP without port, use default port
-        (host.clone(), port.unwrap_or(syncspeaker_network::DEFAULT_PORT))
-    } else {
-        (host.clone(), port.unwrap_or(syncspeaker_network::DEFAULT_PORT))
-    };
-    tracing::info!("Connecting to host {}:{}", actual_host, actual_port);
-
-    let hostname = gethostname::gethostname();
-    let device_name = hostname.to_string_lossy().to_string();
-
-    let mut client = syncspeaker_network::StreamClient::new(device_name);
-    let (mut rx, tx) = client
-        .connect(&actual_host, actual_port)
+pub async fn stop_session() -> Result<(), String> {
+    let session = std::mem::replace(&mut *SESSION.lock().unwrap(), Session::Idle);
+    if matches!(session, Session::Starting) {
+        // Leave an in-progress start alone; it owns the slot.
+        *SESSION.lock().unwrap() = Session::Starting;
+        return Err("Still starting, one moment…".into());
+    }
+    // Tearing down says goodbye on the network, which can take a moment.
+    tokio::task::spawn_blocking(move || drop(session))
         .await
-        .map_err(|e| format!("Connection failed: {}", e))?;
-
-    // Start audio player on a dedicated thread
-    let (buffer_tx, buffer_rx) = std::sync::mpsc::channel();
-    let (stop_tx, stop_rx) = std::sync::mpsc::channel();
-    
-    let output_device_clone = output_device.clone();
-    std::thread::spawn(move || {
-        let mut player = if let Some(dev) = output_device_clone {
-            syncspeaker_audio::AudioPlayer::new_with_device(syncspeaker_audio::AudioConfig::default(), dev)
-        } else {
-            syncspeaker_audio::AudioPlayer::new(syncspeaker_audio::AudioConfig::default())
-        };
-        let _ = buffer_tx.send(player.buffer());
-        if let Err(e) = player.start() {
-            tracing::error!("Failed to start audio: {}", e);
-            return;
-        }
-        let _ = stop_rx.recv();
-        player.stop();
-    });
-    
-    let buffer = buffer_rx.recv().unwrap();
-    STOP_CLIENT_TX.get_or_init(|| Mutex::new(None)).lock().unwrap().replace(stop_tx);
-
-    // Initialize Sync Engine
-    let sync_engine = GLOBAL_SYNC.get_or_init(|| {
-        std::sync::Arc::new(tokio::sync::RwLock::new(syncspeaker_sync::ClockSync::new()))
-    }).clone();
-    
-    // Reset sync on new connection
-    {
-        let mut sync = sync_engine.write().await;
-        sync.reset();
-    }
-    
-    let jitter = GLOBAL_JITTER.get_or_init(|| {
-        std::sync::Arc::new(std::sync::Mutex::new(syncspeaker_audio::JitterBuffer::new(50, 1000, 20)))
-    }).clone();
-    
-    // Reset jitter on new connection
-    {
-        let mut jb = jitter.lock().unwrap();
-        *jb = syncspeaker_audio::JitterBuffer::new(50, 1000, 20);
-    }
-
-    // Scheduler task for Client
-    let jitter_clone = jitter.clone();
-    let buffer_clone = buffer.clone();
-    let sync_clone = sync_engine.clone();
-    tokio::spawn(async move {
-        loop {
-            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos() as u64;
-            
-            let mut popped = false;
-            let mut host_ts_to_check = None;
-            {
-                let jb = jitter_clone.lock().unwrap();
-                host_ts_to_check = jb.peek_timestamp();
-            }
-
-            if let Some(host_ts) = host_ts_to_check {
-                // Convert host timestamp to local timestamp
-                let local_ts = sync_clone.read().await.host_to_local(host_ts);
-                
-                if now >= local_ts {
-                    let mut jb = jitter_clone.lock().unwrap();
-                    if let Some(ts) = jb.peek_timestamp() {
-                        if ts == host_ts {
-                            if let Some(packet) = jb.pop() {
-                                let mut buf = buffer_clone.lock().unwrap();
-                                buf.extend(packet.samples.iter());
-                            }
-                            popped = true;
-                        }
-                    }
-                }
-            }
-            if !popped {
-                tokio::time::sleep(std::time::Duration::from_millis(2)).await;
-            }
-        }
-    });
-
-    // Process incoming messages
-    let sync_for_rx = sync_engine.clone();
-    tokio::spawn(async move {
-        while let Some(msg) = rx.recv().await {
-            match msg {
-                syncspeaker_protocol::Message::AudioData(packet) => {
-                    let mut jb = jitter.lock().unwrap();
-                    jb.push(packet);
-                }
-                syncspeaker_protocol::Message::SyncResponse(resp) => {
-                    let client_recv_time = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .unwrap()
-                        .as_nanos() as u64;
-                    
-                    let mut sync = sync_for_rx.write().await;
-                    sync.add_measurement(
-                        resp.client_send_time,
-                        resp.host_recv_time,
-                        resp.host_send_time,
-                        client_recv_time
-                    );
-                }
-                syncspeaker_protocol::Message::Play => {
-                    tracing::info!("Received Play command");
-                }
-                syncspeaker_protocol::Message::Pause => {
-                    tracing::info!("Received Pause command");
-                }
-                syncspeaker_protocol::Message::Stop => {
-                    tracing::info!("Received Stop command");
-                }
-                _ => {
-                    tracing::debug!("Received message: {:?}", msg.msg_type());
-                }
-            }
-        }
-        tracing::info!("Message channel closed");
-    });
-
-    // Clock Sync background task (sends SyncRequests)
-    let sync_for_tx = sync_engine.clone();
-    tokio::spawn(async move {
-        loop {
-            let interval = sync_for_tx.read().await.suggested_interval();
-            tokio::time::sleep(interval).await;
-            
-            let client_send_time = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos() as u64;
-                
-            let req = syncspeaker_protocol::SyncRequest { client_send_time };
-            if tx.send(syncspeaker_protocol::Message::SyncRequest(req)).await.is_err() {
-                break; // Disconnected
-            }
-        }
-    });
-
-    Ok(format!("Connected to {}:{}", actual_host, actual_port))
+        .map_err(|e| e.to_string())
 }
 
-/// Disconnect from host
+/// Stop any session immediately. Called when the app is closing, so that a
+/// sound output this app switched is switched back.
+pub fn shutdown() {
+    let session = std::mem::replace(&mut *SESSION.lock().unwrap(), Session::Idle);
+    drop(session);
+}
+
+/// While hosting: send everything this computer plays to the capture device
+/// by making it the system's sound output. Undone when hosting stops.
 #[tauri::command]
-pub fn disconnect_client() -> Result<String, String> {
-    tracing::info!("Disconnecting from host");
-    if let Some(m) = STOP_CLIENT_TX.get() {
-        if let Some(tx) = m.lock().unwrap().take() {
-            let _ = tx.send(());
-        }
+pub fn route_system_sound() -> Result<(), String> {
+    match &mut *SESSION.lock().unwrap() {
+        Session::Host(host) => host.route_system_sound(),
+        _ => Err("Not hosting a session.".into()),
     }
-    Ok("Disconnected".to_string())
 }
 
-/// Get current application status
+/// While hosting: put the system's sound output back to what it was.
+#[tauri::command]
+pub fn restore_system_sound() -> Result<(), String> {
+    match &mut *SESSION.lock().unwrap() {
+        Session::Host(host) => {
+            host.restore_system_sound();
+            Ok(())
+        }
+        _ => Err("Not hosting a session.".into()),
+    }
+}
+
+/// Adjust this speaker's timing by ear: positive plays later, negative earlier.
+#[tauri::command]
+pub fn set_sync_trim(trim_ms: i64) -> Result<i64, String> {
+    match &*SESSION.lock().unwrap() {
+        Session::Client(client) => Ok(client.pipeline.set_trim_ms(trim_ms)),
+        _ => Err("Not joined to a session.".into()),
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct Speaker {
+    pub name: String,
+    pub address: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct HostStatus {
+    pub code: String,
+    pub speakers: Vec<Speaker>,
+    /// Addresses for the `CODE@ADDRESS` fallback
+    pub lan_addresses: Vec<String>,
+    /// Whether other computers can find the session by its code
+    pub discoverable: bool,
+    pub discovery_error: Option<String>,
+    pub input_device: String,
+    pub output_device: String,
+    /// Where this computer's sound is going right now
+    pub system_output: Option<String>,
+    /// Whether the app can point the system's sound at the capture device
+    pub can_route_system_sound: bool,
+    /// The output that will be put back when hosting stops, if the app switched it
+    pub restore_output: Option<String>,
+    /// Capture level, 0.0 to 1.0
+    pub level: f32,
+    /// How long the capture device has delivered nothing but silence
+    pub silent_ms: u64,
+    relay: RelayState,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ClientStatus {
+    pub code: String,
+    pub host_name: String,
+    pub route: String,
+    pub output_device: String,
+    #[serde(flatten)]
+    pub sync: ClientSnapshot,
+}
+
+/// Everything the UI needs to draw the current state
+#[derive(Debug, Serialize)]
+pub struct AppStatus {
+    /// "idle", "starting", "host" or "client"
+    pub mode: &'static str,
+    pub host: Option<HostStatus>,
+    pub client: Option<ClientStatus>,
+}
+
 #[tauri::command]
 pub fn get_status() -> AppStatus {
-    // Check if we are running as Host
-    if let Some(m) = ACTIVE_SERVER.get() {
-        if let Some(server) = m.lock().unwrap().as_ref() {
-            let count = server.clients().try_lock().map(|g| g.len()).unwrap_or(0);
-            return AppStatus {
-                mode: "host".to_string(),
-                is_playing: true,
-                connected_clients: count,
-                message: "Streaming Audio".to_string(),
-            };
-        }
-    }
-
-    // Check if we are running as Client
-    if let Some(sync_arc) = GLOBAL_SYNC.get() {
-        if let Ok(sync) = sync_arc.try_read() {
-            if sync.state() != syncspeaker_sync::SyncState::Unsynchronized {
-                return AppStatus {
-                    mode: "client".to_string(),
-                    is_playing: true,
-                    connected_clients: 0,
-                    message: "Synchronized".to_string(),
-                };
+    match &*SESSION.lock().unwrap() {
+        Session::Idle => AppStatus { mode: "idle", host: None, client: None },
+        Session::Starting => AppStatus { mode: "starting", host: None, client: None },
+        Session::Host(host) => {
+            let now = proto::now_ns();
+            let last_sound = host.capture.last_signal_ns().unwrap_or(host.started_ns);
+            AppStatus {
+                mode: "host",
+                host: Some(HostStatus {
+                    code: host.code.clone(),
+                    speakers: host
+                        .server
+                        .clients()
+                        .into_iter()
+                        .map(|c| Speaker { name: c.device_name, address: c.address })
+                        .collect(),
+                    lan_addresses: host.lan_addresses.clone(),
+                    discoverable: host.advertiser.is_some(),
+                    discovery_error: host.discovery_error.clone(),
+                    input_device: host.input_device.clone(),
+                    output_device: host.output_device.clone(),
+                    system_output: audio::default_output_device_name(),
+                    can_route_system_sound: host.can_route_system_sound,
+                    restore_output: host.restore_output.clone(),
+                    level: host.capture.level(),
+                    silent_ms: now.saturating_sub(last_sound) / 1_000_000,
+                    relay: host.relay.lock().unwrap().clone(),
+                }),
+                client: None,
             }
         }
-    }
-
-    AppStatus {
-        mode: "idle".to_string(),
-        is_playing: false,
-        connected_clients: 0,
-        message: "Ready".to_string(),
+        Session::Client(client) => AppStatus {
+            mode: "client",
+            host: None,
+            client: Some(ClientStatus {
+                code: client.code.clone(),
+                host_name: client.host_name.clone(),
+                route: client.route.clone(),
+                output_device: client.output_device.clone(),
+                sync: client.pipeline.snapshot(),
+            }),
+        },
     }
 }
 
-#[derive(serde::Serialize)]
-pub struct SyncDiagnosticsDto {
-    pub offset_ms: f64,
-    pub rtt_ms: f64,
-    pub drift_ms_per_sec: f64,
-    pub buffer_ms: f64,
-}
+/// These tests drive the real command layer against this machine's audio
+/// devices, local network and mDNS stack, standing in for "the other
+/// computer" with the library crates. They are ignored by default; run with
+///
+/// ```text
+/// cargo test -p syncspeaker-desktop -- --ignored --test-threads=1 --skip internet_option
+/// ```
+///
+/// Only silence is ever played, so they are safe to run with speakers on.
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use syncspeaker_protocol::Message;
 
-#[tauri::command]
-pub async fn get_sync_diagnostics() -> Result<SyncDiagnosticsDto, String> {
-    let (offset_ms, rtt_ms, drift_ms_per_sec) = if let Some(sync_arc) = GLOBAL_SYNC.get() {
-        let sync = sync_arc.read().await;
-        let diag = sync.diagnostics();
-        (diag.offset_ms, diag.rtt_ms, diag.drift_ms_per_sec)
-    } else {
-        (0.0, 0.0, 0.0)
-    };
-    
-    let buffer_ms = if let Some(jitter_arc) = GLOBAL_JITTER.get() {
-        let jb = jitter_arc.lock().unwrap();
-        jb.stats().level_ms
-    } else {
-        0.0
-    };
+    /// The session is process-wide state, so these tests must not overlap.
+    static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-    Ok(SyncDiagnosticsDto {
-        offset_ms,
-        rtt_ms,
-        drift_ms_per_sec,
-        buffer_ms,
-    })
+    async fn find(code: &str, secs: u64) -> Option<discovery::DiscoveredHost> {
+        let code = code.to_string();
+        tokio::task::spawn_blocking(move || discovery::find_host(&code, Duration::from_secs(secs)))
+            .await
+            .unwrap()
+            .unwrap()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "uses this machine's audio devices and local network"]
+    async fn hosting_can_be_joined_by_code_and_stops_cleanly() {
+        let _serial = SERIAL.lock().await;
+
+        // Capture from a loopback device so nothing audible is recorded or played.
+        let Some(input) = audio::list_input_devices()
+            .into_iter()
+            .find(|d| d.to_lowercase().contains("blackhole"))
+        else {
+            eprintln!("skipped: no loopback input device on this machine");
+            return;
+        };
+
+        let code = start_host(None, Some(input.clone()), None, false)
+            .await
+            .expect("hosting starts");
+        assert_eq!(discovery::normalize_code(&code).as_deref(), Some(code.as_str()));
+
+        let status = get_status();
+        assert_eq!(status.mode, "host");
+        let host = status.host.expect("host status");
+        assert_eq!(host.code, code);
+        assert_eq!(host.input_device, input);
+        assert!(host.discoverable, "{:?}", host.discovery_error);
+        assert!(host.speakers.is_empty());
+
+        // A second session cannot be started on top of the first.
+        let again = start_host(None, Some(input.clone()), None, false).await;
+        assert!(again.unwrap_err().contains("already hosting"));
+
+        // "The other computer": find the session by its code and join it.
+        let found = find(&code, 5).await.expect("session is discoverable by its code");
+        assert_eq!(found.port, network::DEFAULT_PORT);
+        let other = StreamClient::new("Other Computer".into());
+        let mut conn = other
+            .connect(&found.addresses[0].to_string(), found.port, &code)
+            .await
+            .expect("joins with the right code");
+
+        // Live audio arrives as consecutive 20 ms packets, each stamped to
+        // play about half a second after it was captured.
+        let mut previous: Option<proto::AudioPacket> = None;
+        let mut packets = 0;
+        while packets < 50 {
+            let received = tokio::time::timeout(Duration::from_secs(3), conn.incoming.recv())
+                .await
+                .expect("audio keeps arriving")
+                .expect("connection stays open");
+            let Message::AudioData(packet) = received.message else { continue };
+
+            assert_eq!(packet.samples.len(), proto::SAMPLES_PER_CHUNK);
+            let lead_ms = (packet.timestamp as i64 - received.received_at_ns as i64) / 1_000_000;
+            assert!((350..=520).contains(&lead_ms), "packet due in {lead_ms} ms");
+            if let Some(previous) = &previous {
+                assert_eq!(packet.sequence, previous.sequence + 1);
+                let gap_ms = (packet.timestamp - previous.timestamp) as f64 / 1e6;
+                assert!((gap_ms - 20.0).abs() < 2.0, "packets {gap_ms} ms apart");
+            }
+            previous = Some(packet);
+            packets += 1;
+        }
+
+        let host = get_status().host.unwrap();
+        assert_eq!(host.speakers.len(), 1);
+        assert_eq!(host.speakers[0].name, "Other Computer");
+
+        // The wrong code is turned away.
+        let stranger = StreamClient::new("Stranger".into());
+        let wrong = if code == "11111" { "22222" } else { "11111" };
+        let rejected = stranger.connect("127.0.0.1", network::DEFAULT_PORT, wrong).await;
+        assert!(matches!(rejected, Err(ConnectError::Rejected(_))));
+
+        stop_session().await.expect("stops");
+        assert_eq!(get_status().mode, "idle");
+
+        // The other computer sees the host go, the code disappears from the
+        // network, and the port is free for the next session.
+        let mut ended = false;
+        for _ in 0..500 {
+            match tokio::time::timeout(Duration::from_secs(2), conn.incoming.recv()).await {
+                Ok(None) => {
+                    ended = true;
+                    break;
+                }
+                Ok(Some(_)) => {}
+                Err(_) => break,
+            }
+        }
+        assert!(ended, "client was not told the host stopped");
+        assert!(find(&code, 2).await.is_none(), "session still advertised after stopping");
+        StreamServer::new(None, "0000")
+            .start()
+            .await
+            .expect("port is released");
+    }
+
+    /// Changes this machine's sound output while it runs, and puts it back.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "uses this machine's audio devices and briefly changes its sound output"]
+    async fn sharing_system_sound_switches_the_output_and_puts_it_back() {
+        let _serial = SERIAL.lock().await;
+
+        let Some(loopback) = audio::list_input_devices()
+            .into_iter()
+            .find(|d| d.to_lowercase().contains("blackhole"))
+        else {
+            eprintln!("skipped: no loopback input device on this machine");
+            return;
+        };
+        let original = audio::default_output_device_name().expect("a sound output");
+        if original == loopback {
+            eprintln!("skipped: the sound output is already the loopback device");
+            return;
+        }
+
+        // Whatever happens below, leave this machine's sound output as it was found.
+        struct PutBack(String);
+        impl Drop for PutBack {
+            fn drop(&mut self) {
+                shutdown();
+                if audio::default_output_device_name().as_deref() != Some(self.0.as_str()) {
+                    let _ = audio::set_system_output_device(&self.0);
+                }
+            }
+        }
+        let _put_back = PutBack(original.clone());
+
+        // Not hosting: nothing to route.
+        assert!(route_system_sound().is_err());
+
+        start_host(None, Some(loopback.clone()), None, false).await.expect("hosting starts");
+        let host = get_status().host.unwrap();
+        assert!(host.can_route_system_sound);
+        assert_eq!(host.system_output.as_deref(), Some(original.as_str()));
+        assert_eq!(host.restore_output, None);
+        // The host keeps playing through the real speakers, by name.
+        assert_eq!(host.output_device, original);
+
+        // "Share this computer's sound"
+        route_system_sound().expect("switches the output");
+        let host = get_status().host.unwrap();
+        assert_eq!(host.system_output.as_deref(), Some(loopback.as_str()));
+        assert_eq!(host.restore_output.as_deref(), Some(original.as_str()));
+
+        // Pressing it again changes nothing and still remembers the original.
+        route_system_sound().expect("already routed");
+        assert_eq!(get_status().host.unwrap().restore_output.as_deref(), Some(original.as_str()));
+
+        // "Switch back"
+        restore_system_sound().expect("switches back");
+        let host = get_status().host.unwrap();
+        assert_eq!(host.system_output.as_deref(), Some(original.as_str()));
+        assert_eq!(host.restore_output, None);
+
+        // Stopping while shared puts the output back by itself.
+        route_system_sound().expect("switches the output");
+        assert_eq!(audio::default_output_device_name().as_deref(), Some(loopback.as_str()));
+        stop_session().await.expect("stops");
+        assert_eq!(audio::default_output_device_name().as_deref(), Some(original.as_str()));
+
+        // So does the app closing while shared.
+        start_host(None, Some(loopback.clone()), None, false).await.expect("hosting starts again");
+        route_system_sound().expect("switches the output");
+        shutdown();
+        assert_eq!(get_status().mode, "idle");
+        assert_eq!(audio::default_output_device_name().as_deref(), Some(original.as_str()));
+    }
+
+    /// Opens a public tunnel to this machine on bore.pub for a few seconds.
+    /// Run it on its own, deliberately:
+    /// `cargo test -p syncspeaker-desktop -- --ignored internet_option`
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "opens a public tunnel through bore.pub"]
+    async fn internet_option_makes_the_same_code_work_through_the_relay() {
+        let _serial = SERIAL.lock().await;
+
+        let Some(input) = audio::list_input_devices()
+            .into_iter()
+            .find(|d| d.to_lowercase().contains("blackhole"))
+        else {
+            eprintln!("skipped: no loopback input device on this machine");
+            return;
+        };
+
+        let code = start_host(None, Some(input), None, true).await.expect("hosting starts");
+        let relay = get_status().host.unwrap().relay;
+        assert!(matches!(relay, RelayState::Active), "relay not active: {relay:?}");
+
+        // Reach the session the way a computer on another network would.
+        let port = discovery::code_as_port(&code).expect("relay codes are ports");
+        let remote = StreamClient::new("Remote Computer".into());
+        let mut conn = remote
+            .connect(RELAY_HOST, port, &code)
+            .await
+            .expect("joins through the relay with the same code");
+
+        let mut packets = 0;
+        while packets < 25 {
+            let received = tokio::time::timeout(Duration::from_secs(5), conn.incoming.recv())
+                .await
+                .expect("audio arrives through the relay")
+                .expect("connection stays open");
+            if matches!(received.message, Message::AudioData(_)) {
+                packets += 1;
+            }
+        }
+
+        stop_session().await.expect("stops");
+        assert_eq!(get_status().mode, "idle");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "uses this machine's audio devices and local network"]
+    async fn joining_by_code_finds_the_host_and_synchronizes() {
+        let _serial = SERIAL.lock().await;
+
+        // "The other computer": a host streaming silence, advertised under a code.
+        let code = discovery::generate_code();
+        let server = Arc::new(StreamServer::new(Some(0), code.clone()));
+        let port = server.start().await.unwrap().port();
+        let advertiser = {
+            let code = code.clone();
+            tokio::task::spawn_blocking(move || {
+                discovery::ServiceAdvertiser::start(&code, "Other Computer", port, proto::PROTOCOL_VERSION)
+            })
+            .await
+            .unwrap()
+            .expect("advertises")
+        };
+        let feeder = {
+            let server = server.clone();
+            tokio::spawn(async move {
+                let start = proto::now_ns() + proto::PLAYOUT_DELAY_MS * 1_000_000;
+                let mut tick = tokio::time::interval(Duration::from_millis(20));
+                for sequence in 0u32.. {
+                    tick.tick().await;
+                    let _ = server.broadcast_audio(&proto::AudioPacket {
+                        stream_id: 1,
+                        sequence,
+                        timestamp: start + sequence as u64 * proto::CHUNK_DURATION_NS,
+                        samples: vec![0.0; proto::SAMPLES_PER_CHUNK],
+                    });
+                }
+            })
+        };
+
+        // A wrong code typed with the right address is refused, and the app stays idle.
+        let wrong = if code == "11111" { "22222" } else { "11111" };
+        let refused = join_session(format!("{wrong}@127.0.0.1:{port}"), None).await;
+        assert!(refused.unwrap_err().contains("did not accept code"));
+        assert_eq!(get_status().mode, "idle");
+
+        // The code alone is enough to find the host and join.
+        let summary = join_session(code.clone(), None).await.expect("joins by code");
+        assert!(summary.contains("Other Computer"), "{summary}");
+        assert!(summary.contains("local network"), "{summary}");
+        assert_eq!(server.clients().len(), 1);
+
+        tokio::time::sleep(Duration::from_millis(2500)).await;
+        let status = get_status();
+        assert_eq!(status.mode, "client");
+        let client = status.client.expect("client status");
+        assert_eq!(client.code, code);
+        assert_eq!(client.host_name, "Other Computer");
+        assert!(client.sync.connected);
+        assert!(client.sync.ready, "{:?}", client.sync);
+        // Same machine, so the two clocks are one clock.
+        assert!(client.sync.offset_ms.abs() < 3.0, "offset {} ms", client.sync.offset_ms);
+        assert!(client.sync.rtt_ms < 20.0, "rtt {} ms", client.sync.rtt_ms);
+        // About the playout delay's worth of audio is waiting for its turn.
+        assert!((380.0..=560.0).contains(&client.sync.buffer_ms), "buffer {} ms", client.sync.buffer_ms);
+        // Only packets that came due while the clocks were still being matched are skipped.
+        assert!(client.sync.late_drops <= 30, "{} late drops", client.sync.late_drops);
+
+        let drops_before = client.sync.late_drops;
+        tokio::time::sleep(Duration::from_millis(1000)).await;
+        assert_eq!(get_status().client.unwrap().sync.late_drops, drops_before, "dropping audio in steady state");
+
+        assert_eq!(set_sync_trim(40), Ok(40));
+        assert_eq!(set_sync_trim(9999), Ok(250));
+        assert_eq!(get_status().client.unwrap().sync.trim_ms, 250);
+
+        // The host goes away: the client notices.
+        feeder.abort();
+        drop(advertiser);
+        server.stop();
+        let mut noticed = false;
+        for _ in 0..200 {
+            if !get_status().client.unwrap().sync.connected {
+                noticed = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(noticed, "client did not notice the host stopping");
+
+        stop_session().await.expect("leaves");
+        assert_eq!(get_status().mode, "idle");
+        assert!(set_sync_trim(0).is_err());
+    }
 }
