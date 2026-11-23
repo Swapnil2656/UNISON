@@ -7,6 +7,31 @@ mod commands;
 
 use tracing_subscriber::EnvFilter;
 
+/// Let the app open enough connections at once to search the local network.
+///
+/// That search keeps up to `MAX_ATTEMPTS_IN_FLIGHT` connections open on top
+/// of the files the app already uses, and programs started from a macOS
+/// terminal are limited to 256 open files. Attempts over the limit would
+/// fail silently, so part of the network would never be searched.
+#[cfg(unix)]
+fn raise_open_file_limit() {
+    // SAFETY: getrlimit/setrlimit only read and write the struct passed in.
+    unsafe {
+        let mut limit = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+        if libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) != 0 {
+            return;
+        }
+        // macOS refuses values above 10240 even when the hard limit is higher.
+        let wanted = limit.rlim_max.min(10_240);
+        if limit.rlim_cur < wanted {
+            limit.rlim_cur = wanted;
+            if libc::setrlimit(libc::RLIMIT_NOFILE, &limit) != 0 {
+                tracing::warn!("Could not raise the open-file limit");
+            }
+        }
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     // Initialize logging
@@ -18,6 +43,9 @@ pub fn run() {
         .init();
 
     tracing::info!("SyncSpeaker starting...");
+
+    #[cfg(unix)]
+    raise_open_file_limit();
 
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())

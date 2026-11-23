@@ -43,14 +43,17 @@ The joining computer needs nothing installed besides SyncSpeaker.
 
 ### If the code is not found
 
-The code alone should be enough. SyncSpeaker first asks the network who has the code; if nothing answers within about a second (many routers and firewalls drop that kind of question), it tries the code at every address on your local network instead. That takes a second or two longer.
+The code alone should be enough. SyncSpeaker first asks the network who has the code; if nothing answers within about a second (many routers and firewalls drop that kind of question), it tries the code at the nearest 254 addresses on your local network instead.
 
-If it still is not found:
+If you type the code with an address (`48213@192.168.1.20`) and nothing answers there, SyncSpeaker looks for the code instead. The host's address changes whenever it joins another network, so an address that worked yesterday may not work today; the code still does.
 
-- Check that both computers are on the same network and that the host screen still shows the code.
-- On the host, allow SyncSpeaker to accept incoming connections when the system's firewall asks. This is the usual cause.
-- Networks that keep devices apart from each other entirely (guest Wi-Fi, some campuses and offices) cannot work. The host screen also shows a direct form such as `48213@192.168.1.20` to try.
-- Not on the same network at all? On the host, open **Sound source and options** and tick **Let computers on other networks join too** before hosting. The audio then travels through the public relay `bore.pub`: expect lower reliability, and note that the stream is not encrypted.
+If it still does not connect, the error says which of these it is:
+
+- **"No session with code … was found":** check that both computers are on the same network and the host screen still shows that code.
+- **"Found … but could not connect to it":** the computers can see each other but not connect. Either the host's firewall is blocking SyncSpeaker (allow it to accept incoming connections), or the network keeps devices apart, which is common on office, campus and hostel Wi‑Fi. For the latter, use the internet relay (below).
+- **On a Mac,** allow SyncSpeaker when macOS asks to find devices on your local network. If it was declined, turn it on in **System Settings › Privacy & Security › Local Network**.
+
+**Different networks, or a network that keeps devices apart:** on the host, open **Sound source and options** and tick **Let computers on other networks join too** before hosting, then join with the code it shows. The audio then travels through the public relay `bore.pub`: expect lower reliability, and note that the stream is not encrypted.
 
 ### If the two computers sound like an echo
 
