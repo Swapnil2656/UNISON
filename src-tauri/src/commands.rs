@@ -100,8 +100,10 @@ struct HostSession {
     input_device: String,
     output_device: String,
     /// Whether the capture device can also be the system's sound output
-    /// (true for loopback devices such as BlackHole, false for microphones)
+    /// (true for loopback devices such as BlackHole)
     can_route_system_sound: bool,
+    /// Capturing with the operating system's own capture (no loopback device)
+    builtin_capture: bool,
     /// The system sound output to put back when hosting stops, if this
     /// session changed it
     restore_output: Option<String>,
@@ -120,11 +122,15 @@ impl HostSession {
     /// making it the system's sound output. Remembers what to put back.
     fn route_system_sound(&mut self) -> Result<(), String> {
         if !self.can_route_system_sound {
-            return Err(format!(
-                "'{}' cannot be used as a sound output. To share everything this computer plays, \
-                 pick a loopback device such as BlackHole as the sound to share.",
-                self.input_device
-            ));
+            return Err(if self.builtin_capture {
+                "This computer's sound is already being shared; nothing needs to be switched.".to_string()
+            } else {
+                format!(
+                    "'{}' cannot be used as a sound output. To share everything this computer plays, \
+                     pick a loopback device such as BlackHole as the sound to share.",
+                    self.input_device
+                )
+            });
         }
         let current = audio::default_output_device_name();
         if current.as_deref() == Some(self.input_device.as_str()) {
@@ -213,17 +219,102 @@ fn spawn_player(
     Ok((buffer, stop_tx))
 }
 
-/// Start capturing from `input_device` (None = system default).
+/// Where the host's sound comes from. Never a microphone.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CaptureSource {
+    /// Everything this computer plays, captured by the operating system
+    /// itself (macOS 14.2 and later)
+    ThisComputer,
+    /// A loopback device such as BlackHole or VB-CABLE
+    Device(String),
+}
+
+impl CaptureSource {
+    fn label(&self) -> String {
+        match self {
+            Self::ThisComputer => "Everything this computer plays".into(),
+            Self::Device(name) => name.clone(),
+        }
+    }
+}
+
+/// What to say when this computer has no way to capture its own sound
+fn no_source_help() -> String {
+    let setup = if cfg!(target_os = "windows") {
+        "install the free VB-CABLE driver, choose “CABLE Input” as the sound output in Windows settings, \
+         and pick “CABLE Output” as the sound to share"
+    } else if cfg!(target_os = "linux") {
+        "create a virtual output with `pactl load-module module-null-sink sink_name=syncspeaker`, make it the \
+         default output, and share its monitor"
+    } else {
+        "update to macOS 14.2 or later, or install the free BlackHole driver and pick it as the sound to share"
+    };
+    format!(
+        "This computer has no way to share its own sound yet, and SyncSpeaker never uses the microphone \
+         instead. To share everything it plays, {setup}."
+    )
+}
+
+/// Pick the capture source. `requested` is what the user chose (None means
+/// "whatever is best"); `builtin` says whether the system can capture its
+/// own sound; `devices` are the loopback devices present.
+fn choose_capture_source(
+    requested: Option<&str>,
+    builtin: bool,
+    devices: &[String],
+) -> Result<CaptureSource, String> {
+    match requested.map(str::trim).filter(|r| !r.is_empty()) {
+        Some(name) if name == audio::SYSTEM_SOUND_DEVICE_NAME => {
+            if builtin {
+                Ok(CaptureSource::ThisComputer)
+            } else {
+                Err(no_source_help())
+            }
+        }
+        Some(name) if audio::is_system_sound_source(name) => Ok(CaptureSource::Device(name.to_string())),
+        Some(name) => Err(format!(
+            "'{name}' is a microphone or other input, not this computer's sound. SyncSpeaker only shares \
+             what this computer plays."
+        )),
+        // An installed loopback device is the long-proven route; the built-in
+        // capture needs no setup at all.
+        None => match devices.first() {
+            Some(device) => Ok(CaptureSource::Device(device.clone())),
+            None if builtin => Ok(CaptureSource::ThisComputer),
+            None => Err(no_source_help()),
+        },
+    }
+}
+
+/// Start capturing from `source`.
 fn spawn_capture(
-    input_device: Option<String>,
+    source: CaptureSource,
     packet_tx: tokio::sync::mpsc::UnboundedSender<proto::AudioPacket>,
 ) -> Result<(Arc<audio::CaptureStats>, std_mpsc::Sender<()>), String> {
     let (ready_tx, ready_rx) = std_mpsc::channel();
     let (stop_tx, stop_rx) = std_mpsc::channel::<()>();
 
     std::thread::spawn(move || {
+        // The tap lives on this thread, next to the stream reading it, and
+        // goes away after it (normal sound comes back when it does).
+        let tap = match &source {
+            CaptureSource::ThisComputer => match audio::SystemAudioTap::start() {
+                Ok(tap) => Some(tap),
+                Err(e) => {
+                    let _ = ready_tx.send(Err(format!("{e:#}")));
+                    return;
+                }
+            },
+            CaptureSource::Device(_) => None,
+        };
+        let device = match (&source, &tap) {
+            (CaptureSource::Device(name), _) => name.clone(),
+            (CaptureSource::ThisComputer, Some(tap)) => tap.device_name().to_string(),
+            (CaptureSource::ThisComputer, None) => unreachable!("tap started above"),
+        };
+
         let delay_ns = proto::PLAYOUT_DELAY_MS * 1_000_000;
-        let mut capture = audio::AudioCapture::new(input_device, delay_ns, packet_tx);
+        let mut capture = audio::AudioCapture::new(device, delay_ns, packet_tx);
         match capture.start() {
             Ok(()) => {
                 let _ = ready_tx.send(Ok(capture.stats()));
@@ -234,6 +325,7 @@ fn spawn_capture(
                 let _ = ready_tx.send(Err(format!("{e:#}")));
             }
         }
+        drop(tap);
     });
 
     let stats = ready_rx
@@ -314,10 +406,32 @@ pub fn get_app_info() -> AppInfo {
 /// List available audio devices (input and output)
 #[tauri::command]
 pub fn list_audio_devices() -> serde_json::Value {
+    let builtin = audio::native_system_capture_supported();
+    let devices = audio::list_system_sound_sources();
+
+    // Only sources of this computer's own sound: microphones are not offered.
+    let mut sources = Vec::new();
+    if builtin {
+        sources.push(serde_json::json!({
+            "id": audio::SYSTEM_SOUND_DEVICE_NAME,
+            "label": CaptureSource::ThisComputer.label(),
+            "builtin": true,
+        }));
+    }
+    for device in &devices {
+        sources.push(serde_json::json!({ "id": device, "label": device, "builtin": false }));
+    }
+
+    let recommended = match choose_capture_source(None, builtin, &devices) {
+        Ok(CaptureSource::ThisComputer) => Some(audio::SYSTEM_SOUND_DEVICE_NAME.to_string()),
+        Ok(CaptureSource::Device(name)) => Some(name),
+        Err(_) => None,
+    };
+
     serde_json::json!({
-        "input": audio::list_input_devices(),
+        "sources": sources,
+        "recommended_source": recommended,
         "output": audio::list_output_devices(),
-        "default_input": audio::default_input_device_name(),
         "default_output": audio::default_output_device_name(),
     })
 }
@@ -345,15 +459,21 @@ pub async fn start_host(
         None => None,
     };
 
+    let source = choose_capture_source(
+        input_device.as_deref(),
+        audio::native_system_capture_supported(),
+        &audio::list_system_sound_sources(),
+    )?;
+
     // Playing the capture device's own audio back into it would loop forever.
-    let input_name = input_device.clone().or_else(audio::default_input_device_name);
     let output_name = output_device.clone().or_else(audio::default_output_device_name);
-    if input_name.is_some() && input_name == output_name {
-        return Err(format!(
-            "'{}' is selected as both the capture source and the output. \
-             That would feed the sound back into itself — choose your speakers as the output.",
-            input_name.unwrap_or_default()
-        ));
+    if let CaptureSource::Device(device) = &source {
+        if output_name.as_deref() == Some(device.as_str()) {
+            return Err(format!(
+                "'{device}' is selected as both the sound to share and the output. \
+                 That would feed the sound back into itself — choose your speakers as the output."
+            ));
+        }
     }
 
     // With the relay, the code doubles as the relay's public port, so it has
@@ -372,7 +492,7 @@ pub async fn start_host(
     // about to be pointed at the capture device.
     let (monitor, stop_player) = spawn_player(output_name.clone())?;
     let (packet_tx, packet_rx) = tokio::sync::mpsc::unbounded_channel();
-    let (capture, stop_capture) = spawn_capture(input_device, packet_tx)?;
+    let (capture, stop_capture) = spawn_capture(source.clone(), packet_tx)?;
     let pipeline = HostPipeline::start(server.clone(), packet_rx, Some(monitor));
 
     // Make the session findable by its code on the local network.
@@ -414,12 +534,13 @@ pub async fn start_host(
         server,
         advertiser,
         discovery_error,
+        // Pointing the sound output at the capture device is only needed
+        // (and only possible) for a loopback device.
         can_route_system_sound: audio::can_set_system_output_device()
-            && input_name
-                .as_ref()
-                .is_some_and(|input| audio::list_output_devices().contains(input)),
+            && matches!(&source, CaptureSource::Device(d) if audio::list_output_devices().contains(d)),
+        builtin_capture: source == CaptureSource::ThisComputer,
         restore_output: None,
-        input_device: input_name.unwrap_or_else(|| "System default".into()),
+        input_device: source.label(),
         output_device: output_name.unwrap_or_else(|| "System default".into()),
         capture,
         started_ns: proto::now_ns(),
@@ -866,6 +987,8 @@ pub struct HostStatus {
     pub system_output: Option<String>,
     /// Whether the app can point the system's sound at the capture device
     pub can_route_system_sound: bool,
+    /// The operating system captures the sound itself: nothing to route
+    pub builtin_capture: bool,
     /// The output that will be put back when hosting stops, if the app switched it
     pub restore_output: Option<String>,
     /// Capture level, 0.0 to 1.0
@@ -919,6 +1042,7 @@ pub fn get_status() -> AppStatus {
                     output_device: host.output_device.clone(),
                     system_output: audio::default_output_device_name(),
                     can_route_system_sound: host.can_route_system_sound,
+                    builtin_capture: host.builtin_capture,
                     restore_output: host.restore_output.clone(),
                     level: host.capture.level(),
                     silent_ms: now.saturating_sub(last_sound) / 1_000_000,
@@ -957,6 +1081,58 @@ mod tests {
 
     /// The session is process-wide state, so these tests must not overlap.
     static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    #[test]
+    fn a_microphone_is_never_chosen_or_accepted() {
+        let none: Vec<String> = Vec::new();
+        for mic in ["MacBook Air Microphone", "External Microphone", "Microphone Array (Realtek(R) Audio)"] {
+            let error = choose_capture_source(Some(mic), true, &none).unwrap_err();
+            assert!(error.contains("microphone"), "{error}");
+        }
+        // With nothing to capture the computer's sound, hosting is refused
+        // instead of falling back to the default input.
+        let error = choose_capture_source(None, false, &none).unwrap_err();
+        assert!(error.contains("never uses the microphone"), "{error}");
+        let error = choose_capture_source(Some(audio::SYSTEM_SOUND_DEVICE_NAME), false, &none).unwrap_err();
+        assert!(error.contains("never uses the microphone"), "{error}");
+    }
+
+    #[test]
+    fn the_computers_own_sound_is_chosen_automatically() {
+        let blackhole = vec!["BlackHole 2ch".to_string()];
+        let none: Vec<String> = Vec::new();
+
+        // An installed loopback device first, then the built-in capture.
+        assert_eq!(
+            choose_capture_source(None, true, &blackhole),
+            Ok(CaptureSource::Device("BlackHole 2ch".into()))
+        );
+        assert_eq!(choose_capture_source(None, true, &none), Ok(CaptureSource::ThisComputer));
+        assert_eq!(choose_capture_source(Some(""), true, &none), Ok(CaptureSource::ThisComputer));
+
+        // Either can be picked explicitly.
+        assert_eq!(
+            choose_capture_source(Some(audio::SYSTEM_SOUND_DEVICE_NAME), true, &blackhole),
+            Ok(CaptureSource::ThisComputer)
+        );
+        assert_eq!(
+            choose_capture_source(Some("CABLE Output (VB-Audio Virtual Cable)"), false, &none),
+            Ok(CaptureSource::Device("CABLE Output (VB-Audio Virtual Cable)".into()))
+        );
+    }
+
+    #[test]
+    fn the_device_list_offers_no_microphones() {
+        let devices = list_audio_devices();
+        let sources = devices["sources"].as_array().unwrap();
+        for source in sources {
+            let id = source["id"].as_str().unwrap();
+            assert!(audio::is_system_sound_source(id), "{id} offered as a sound to share");
+        }
+        if let Some(recommended) = devices["recommended_source"].as_str() {
+            assert!(sources.iter().any(|s| s["id"] == recommended));
+        }
+    }
 
     #[test]
     fn the_active_networks_address_is_listed_first() {

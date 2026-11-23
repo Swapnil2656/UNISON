@@ -5,6 +5,9 @@
 	<!-- Capturing from any input device, including a loopback device such as BlackHole -->
 	<key>NSMicrophoneUsageDescription</key>
 	<string>SyncSpeaker captures this computer's sound so it can be played in sync on your other computers.</string>
+	<!-- Capturing everything this Mac plays, without a microphone (macOS 14.2+) -->
+	<key>NSAudioCaptureUsageDescription</key>
+	<string>SyncSpeaker shares what this Mac plays so your other computers can play it in sync. It never records the microphone.</string>
 	<!-- Finding and connecting to the other computer on the same network -->
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>SyncSpeaker finds and connects to your other computers on this network.</string>
