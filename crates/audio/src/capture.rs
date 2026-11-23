@@ -179,27 +179,54 @@ impl Packetizer {
     }
 }
 
-/// Name of the system's default input device, if there is one
-pub fn default_input_device_name() -> Option<String> {
-    cpal::default_host().default_input_device()?.name().ok()
+/// Whether an input device carries a computer's own sound (a loopback or
+/// "virtual cable" device) rather than a microphone or line input.
+///
+/// SyncSpeaker only ever captures such devices: anything else would put the
+/// room's sound into the stream. Windows' "Stereo Mix" is left out on
+/// purpose: it also records SyncSpeaker's own playback, which would echo
+/// round and round.
+pub fn is_system_sound_source(name: &str) -> bool {
+    let name = name.to_lowercase();
+    const SOURCES: [&str; 8] = [
+        "blackhole",     // macOS
+        "soundflower",   // macOS, older
+        "loopback",      // Rogue Amoeba Loopback (macOS)
+        "vb-audio",      // VB-CABLE (Windows, macOS)
+        "cable output",  // VB-CABLE (Windows)
+        "voicemeeter",   // VoiceMeeter (Windows)
+        "monitor of",    // PulseAudio/PipeWire monitor source (Linux)
+        ".monitor",      // the same, by its technical name
+    ];
+    name == crate::SYSTEM_SOUND_DEVICE_NAME.to_lowercase() || SOURCES.iter().any(|s| name.contains(s))
+}
+
+/// Input devices on this computer that carry its own sound, never microphones.
+/// Leaves out SyncSpeaker's own capture device, which exists only while hosting.
+pub fn list_system_sound_sources() -> Vec<String> {
+    crate::list_input_devices()
+        .into_iter()
+        .filter(|name| name != crate::SYSTEM_SOUND_DEVICE_NAME && is_system_sound_source(name))
+        .collect()
 }
 
 /// Audio capture from the system's native audio API
 pub struct AudioCapture {
     stream: Option<cpal::Stream>,
     packet_tx: UnboundedSender<AudioPacket>,
-    /// Specific input device name (None = use system default)
-    device_name: Option<String>,
+    /// The input device to capture. Always named: falling back to "the
+    /// default input" would mean the microphone.
+    device_name: String,
     playout_delay_ns: u64,
     stats: Arc<CaptureStats>,
 }
 
 impl AudioCapture {
-    /// Create a capture on the named input device (None = system default).
+    /// Create a capture on the named input device.
     ///
     /// Every packet is stamped to play `playout_delay_ns` after it was captured.
     pub fn new(
-        device_name: Option<String>,
+        device_name: String,
         playout_delay_ns: u64,
         packet_tx: UnboundedSender<AudioPacket>,
     ) -> Self {
@@ -221,15 +248,12 @@ impl AudioCapture {
     pub fn start(&mut self) -> Result<()> {
         let host = cpal::default_host();
 
-        let device = if let Some(ref name) = self.device_name {
-            host.input_devices()
-                .context("Failed to list audio input devices")?
-                .find(|d| d.name().map(|n| n == *name).unwrap_or(false))
-                .with_context(|| format!("Input device '{}' not found", name))?
-        } else {
-            host.default_input_device()
-                .context("No audio input device found")?
-        };
+        let name = &self.device_name;
+        let device = host
+            .input_devices()
+            .context("Failed to list audio input devices")?
+            .find(|d| d.name().map(|n| n == *name).unwrap_or(false))
+            .with_context(|| format!("Input device '{}' not found", name))?;
         let device_label = device.name().unwrap_or_default();
 
         // Use whatever format the device runs at and convert, rather than
@@ -391,6 +415,41 @@ mod tests {
         let (packets, _) = run(96_000, 2, 1024, 1.0, -0.5);
         assert!((48..=50).contains(&packets.len()), "{}", packets.len());
         assert!(packets[0].samples.iter().all(|s| (*s + 0.5).abs() < 1e-6));
+    }
+
+    #[test]
+    fn microphones_are_never_system_sound() {
+        for mic in [
+            "MacBook Air Microphone",
+            "MacBook Pro Microphone",
+            "External Microphone",
+            "AirPods Pro",
+            "Microphone Array (Realtek(R) Audio)",
+            "Headset Microphone (USB Audio)",
+            "Built-in Audio Analog Stereo",
+            "Stereo Mix (Realtek(R) Audio)",
+            "iPhone Microphone",
+            "",
+        ] {
+            assert!(!is_system_sound_source(mic), "{mic} must not be captured");
+        }
+    }
+
+    #[test]
+    fn loopback_devices_are_system_sound() {
+        for source in [
+            "BlackHole 2ch",
+            "BlackHole 16ch",
+            "Soundflower (2ch)",
+            "Loopback Audio",
+            "CABLE Output (VB-Audio Virtual Cable)",
+            "VoiceMeeter Output (VB-Audio VoiceMeeter VAIO)",
+            "Monitor of SyncSpeaker",
+            "alsa_output.pci-0000_00_1f.3.analog-stereo.monitor",
+            crate::SYSTEM_SOUND_DEVICE_NAME,
+        ] {
+            assert!(is_system_sound_source(source), "{source} carries the computer's sound");
+        }
     }
 
     #[test]

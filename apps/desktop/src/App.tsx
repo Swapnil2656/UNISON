@@ -9,10 +9,18 @@ interface AppInfo {
   device_name: string;
 }
 
+/** A source of this computer's own sound. Microphones are never listed. */
+interface SoundSource {
+  id: string;
+  label: string;
+  /** Captured by the operating system itself, no driver needed */
+  builtin: boolean;
+}
+
 interface AudioDevices {
-  input: string[];
+  sources: SoundSource[];
+  recommended_source: string | null;
   output: string[];
-  default_input: string | null;
   default_output: string | null;
 }
 
@@ -32,6 +40,7 @@ interface HostStatus {
   output_device: string;
   system_output: string | null;
   can_route_system_sound: boolean;
+  builtin_capture: boolean;
   restore_output: string | null;
   level: number;
   silent_ms: number;
@@ -131,8 +140,8 @@ function App() {
     invoke<AudioDevices>("list_audio_devices")
       .then((found) => {
         setDevices(found);
-        // Capture from a loopback device if there is one: that is the system's sound.
-        setInput(found.input.find(isLoopback) ?? found.default_input ?? found.input[0] ?? "");
+        // Only ever this computer's own sound; the backend picks the best source.
+        setInput(found.recommended_source ?? "");
         // Play through real speakers, never back into the loopback device.
         const speakers =
           [found.default_output, ...found.output].find((d) => d && !isLoopback(d) && !/multi-output/i.test(d)) ??
@@ -254,9 +263,10 @@ function App() {
                     <label>
                       <span>Sound to share</span>
                       <select value={input} onChange={(e) => setInput(e.target.value)}>
-                        {devices.input.map((d) => (
-                          <option key={d} value={d}>
-                            {d}
+                        {devices.sources.length === 0 && <option value="">Nothing available yet</option>}
+                        {devices.sources.map((source) => (
+                          <option key={source.id} value={source.id}>
+                            {source.label}
                           </option>
                         ))}
                       </select>
@@ -284,10 +294,10 @@ function App() {
                   </div>
                 )}
 
-                {devices && !devices.input.some(isLoopback) && (
+                {devices && devices.sources.length === 0 && (
                   <p className="device-hint">
-                    To share everything this computer plays (not just the microphone), set up{" "}
-                    <strong>{help.driver}</strong> and {help.pick}.
+                    SyncSpeaker shares only what this computer plays, never the microphone. This computer
+                    can't capture its own sound yet: set up <strong>{help.driver}</strong> and {help.pick}.
                   </p>
                 )}
               </section>
@@ -348,7 +358,15 @@ function App() {
             {host.silent_ms > 3000 && (
               <div className="notice warning">
                 <strong>No sound is reaching SyncSpeaker.</strong>{" "}
-                {routed ? (
+                {host.builtin_capture ? (
+                  <>
+                    Play something on this computer — you will hear it here through {host.output_device}, in step
+                    with the other computers. If something is already playing, allow{" "}
+                    {appInfo?.platform === "macos" ? "SyncSpeaker" : "the app"} to record system audio in System
+                    Settings › Privacy & Security › Screen & System Audio Recording (when running it with{" "}
+                    <code>npm run tauri dev</code>, allow the terminal app instead), then stop and start hosting.
+                  </>
+                ) : routed ? (
                   <>
                     This computer's sound is being shared. Play something — you will hear it here through{" "}
                     {host.output_device}.
@@ -373,7 +391,7 @@ function App() {
                     {help.settings}, then play something. You will hear it here through {host.output_device}.
                   </>
                 ) : (
-                  <>Nothing is coming from {host.input_device}. Play something, or pick another sound source.</>
+                  <>Nothing is coming from {host.input_device}. Play something on this computer.</>
                 )}
               </div>
             )}
@@ -400,7 +418,9 @@ function App() {
                 </span>
               </div>
               <div className="status-row">
-                <span className="status-label">Sound from {host.input_device}</span>
+                <span className="status-label">
+                  {host.builtin_capture ? "This computer's sound" : `Sound from ${host.input_device}`}
+                </span>
                 <span
                   className="meter"
                   role="meter"

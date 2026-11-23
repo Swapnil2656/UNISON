@@ -20,5 +20,11 @@ tokio = { workspace = true, features = ["sync"] }
 # Switching the system's sound output device (the same bindings cpal uses)
 [target.'cfg(target_os = "macos")'.dependencies]
 coreaudio-sys = { version = "0.2", default-features = false, features = ["core_audio"] }
+# Capturing the system's sound with a Core Audio process tap (macOS 14.2+).
+# The same versions Tauri already uses.
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSDictionary", "NSObject", "NSString", "NSUUID", "NSValue"] }
+objc2-core-audio = { version = "0.3", default-features = false, features = ["std", "objc2", "objc2-foundation", "AudioHardware"] }
+libc = "0.2"
 
 [dev-dependencies]

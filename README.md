@@ -29,17 +29,15 @@ Prefer to pick the code yourself? Type it next to **Start hosting**, then type t
 
 ### Sharing everything the host plays
 
-macOS has no built-in way for an app to hear the system's own sound, so the host needs a loopback audio driver. The free [BlackHole](https://github.com/ExistentialAudio/BlackHole) (2ch) works:
+SyncSpeaker shares only what the host computer plays. It never records the microphone, and it will refuse to host rather than fall back to one.
 
-1. Install BlackHole 2ch on the host.
-2. Press **Start hosting**. **Sound to share** is BlackHole 2ch and **Play here through** is your speakers (both are picked automatically).
-3. On the hosting screen, press **Share this computer's sound**.
+**macOS 14.2 or later:** nothing to install. With no BlackHole present, SyncSpeaker captures everything the Mac plays itself ("Everything this computer plays" under **Sound to share**). While hosting, the Mac's normal sound is muted and you hear SyncSpeaker's copy, in step with the other computers; it comes back as soon as you stop hosting or quit. The first time, macOS asks to let SyncSpeaker record system audio. If no sound arrives, allow it in **System Settings › Privacy & Security › Screen & System Audio Recording**. When running SyncSpeaker with `npm run tauri dev`, the permission belongs to the terminal app it was started from, so allow that app instead.
 
-That button points the Mac's sound output at BlackHole for you, so there is no need to open System Settings. It is switched back when you stop hosting or quit the app, or straight away with **Switch back** on the same screen. If the app is force-quit or crashes while sharing, the output stays on BlackHole and the Mac seems silent: set it back in **System Settings › Sound › Output**.
+**With BlackHole installed (any macOS version):** SyncSpeaker uses it by default, because it is the longer-proven route. Install the free [BlackHole](https://github.com/ExistentialAudio/BlackHole) (2ch), press **Start hosting**, then press **Share this computer's sound** on the hosting screen. That points the Mac's sound output at BlackHole, and switches it back when you stop hosting or quit. If the app is force-quit or crashes while sharing, the output stays on BlackHole and the Mac seems silent: set it back in **System Settings › Sound › Output**.
 
-The host then hears its own sound through SyncSpeaker, half a second late, exactly in step with the other computers. Do not use a Multi-Output Device that includes the speakers: the host would play everything twice, once immediately and once in sync.
+Either way, the host hears its own sound through SyncSpeaker half a second late, in step with the other computers. Do not use a Multi-Output Device that includes the speakers: the host would play everything twice.
 
-The joining computer needs nothing installed besides SyncSpeaker.
+The joining computers need nothing installed besides SyncSpeaker.
 
 ### If the code is not found
 
@@ -97,7 +95,7 @@ Live audio from one Mac plays in sync on other Macs, paired by session code. Tes
 
 | Platform | Join as a speaker | Host (share its sound) | Status |
 |----------|-------------------|------------------------|--------|
-| macOS | Yes | Yes, with BlackHole; one-click output switching | Used daily; two Macs tested together |
+| macOS | Yes | Yes: built in on macOS 14.2+, or with BlackHole | Used daily; two Macs tested together |
 | Windows 10/11 | Yes | Yes, with VB-CABLE; set the output by hand | Builds and passes tests in CI; not yet run on a real PC |
 | Linux | Yes | Yes, with a null sink; set the output by hand | Builds and passes tests in CI; not yet run on a real machine |
 
@@ -169,7 +167,8 @@ cargo run -p syncspeaker-discovery --example find -- 48213
 ## Current Limitations
 
 - Windows and Linux builds are verified by automated build and tests only, not yet on real machines
-- System audio capture on the host needs a loopback device (BlackHole, VB-CABLE, or a null sink), and only macOS can switch the sound output for you
+- Hosting on Windows and Linux needs a loopback device (VB-CABLE, or a null sink); macOS 14.2+ needs nothing
+- The built-in macOS capture has not yet been heard end to end: on the development machine the system-audio permission was not granted
 - Uncompressed audio (about 3 Mbit/s per joined computer); Opus planned
 - Audio is not encrypted, and the session code is a convenience, not a password: anyone on the same network who learns it can listen
 - A client does not reconnect by itself if the host restarts
