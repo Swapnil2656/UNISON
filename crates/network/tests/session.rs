@@ -222,6 +222,26 @@ async fn scanning_finds_the_host_with_the_right_code_among_many_addresses() {
 }
 
 #[tokio::test]
+async fn scanning_tries_addresses_beyond_the_first_wave() {
+    // More addresses than are tried at once, with the host at the very end:
+    // it is only found if each finished attempt makes room for the next.
+    let count = syncspeaker_network::MAX_ATTEMPTS_IN_FLIGHT * 2 + 10;
+    let mut addresses = Vec::with_capacity(count + 1);
+    for _ in 0..count {
+        addresses.push(local(closed_port().await));
+    }
+    let (_server, port) = start_server().await;
+    addresses.push(local(port));
+
+    let client = std::sync::Arc::new(StreamClient::new("Test Speaker".into()));
+    let (address, _conn) = timeout(Duration::from_secs(10), client.connect_first(addresses, CODE))
+        .await
+        .expect("finishes")
+        .expect("finds the host at the end of the list");
+    assert_eq!(address, local(port));
+}
+
+#[tokio::test]
 async fn scanning_reports_nothing_when_no_host_has_the_code() {
     let other = StreamServer::new(Some(0), "11111");
     let other_port = other.start().await.unwrap().port();

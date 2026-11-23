@@ -21,6 +21,10 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 /// the same network answer within a few milliseconds or not at all.
 const SCAN_CONNECT_TIMEOUT: Duration = Duration::from_millis(700);
 
+/// Most connection attempts `connect_first` has open at once. Each one is
+/// an open file, and programs on macOS start with a limit of 256 of those.
+pub const MAX_ATTEMPTS_IN_FLIGHT: usize = 128;
+
 /// Why a connection attempt failed
 #[derive(Debug, Error)]
 pub enum ConnectError {
@@ -110,8 +114,9 @@ impl StreamClient {
         addresses: impl IntoIterator<Item = SocketAddr>,
         join_code: &str,
     ) -> Option<(SocketAddr, Connection)> {
+        let mut waiting = addresses.into_iter();
         let mut attempts = JoinSet::new();
-        for address in addresses {
+        let start = |attempts: &mut JoinSet<_>, address: SocketAddr| {
             let client = self.clone();
             let code = join_code.to_string();
             attempts.spawn(async move {
@@ -120,13 +125,20 @@ impl StreamClient {
                     .await
                     .map(|connection| (address, connection))
             });
-        }
+        };
 
+        // Keep at most MAX_ATTEMPTS_IN_FLIGHT open; start the next as each ends.
+        for address in waiting.by_ref().take(MAX_ATTEMPTS_IN_FLIGHT) {
+            start(&mut attempts, address);
+        }
         while let Some(finished) = attempts.join_next().await {
             if let Ok(Ok(joined)) = finished {
                 // Dropping the set cancels the attempts still in flight.
                 info!("Found the session at {}", joined.0);
                 return Some(joined);
+            }
+            if let Some(address) = waiting.next() {
+                start(&mut attempts, address);
             }
         }
         None
