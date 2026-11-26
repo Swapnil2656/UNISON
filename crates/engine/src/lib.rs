@@ -14,14 +14,19 @@
 //! No audio devices are touched here, so the whole path can be exercised in
 //! tests with synthetic packets.
 
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+pub mod file_player;
+pub mod speakers;
+pub use file_player::{FilePlayer, Transport};
+pub use speakers::{effective_settings, SpeakerMixer, SpeakerSetup};
+
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde::Serialize;
-use syncspeaker_audio::{release_due, JitterBuffer, SharedSampleBuffer};
+use syncspeaker_audio::{apply_speaker_settings, release_due, JitterBuffer, PlayerHandle, SharedSampleBuffer};
 use syncspeaker_network::{Connection, StreamServer};
-use syncspeaker_protocol::{self as proto, AudioPacket, Message};
+use syncspeaker_protocol::{self as proto, AudioPacket, Message, SpeakerReport, SpeakerSettings};
 use syncspeaker_sync::{ClockSync, SyncState};
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::task::JoinHandle;
@@ -32,6 +37,18 @@ const SCHEDULER_TICK: Duration = Duration::from_millis(2);
 
 /// Largest manual sync adjustment a listener can dial in, either way
 pub const MAX_TRIM_MS: i64 = 250;
+
+/// Largest delay the host can give one speaker, either way, in milliseconds.
+/// Enough for distance in a large room and for Bluetooth speakers.
+pub const MAX_SPEAKER_DELAY_MS: f32 = 250.0;
+
+/// How often a speaker tells the host how it is doing
+const REPORT_INTERVAL: Duration = Duration::from_secs(1);
+
+fn delay_ns(delay_ms: f32) -> i64 {
+    let ms = if delay_ms.is_finite() { delay_ms } else { 0.0 };
+    (ms.clamp(-MAX_SPEAKER_DELAY_MS, MAX_SPEAKER_DELAY_MS) as f64 * 1_000_000.0) as i64
+}
 
 /// The clock a device schedules playback against.
 ///
@@ -94,10 +111,45 @@ fn stream_format() -> (u32, u16) {
     (proto::DEFAULT_SAMPLE_RATE, proto::DEFAULT_CHANNELS)
 }
 
-/// Host side: sends captured packets to the clients and plays them locally,
-/// both on the same timeline.
+/// Live measurements of what the host is sending
+#[derive(Debug, Default)]
+struct HostStats {
+    packets_sent: AtomicU64,
+    peak_left: AtomicU32,
+    peak_right: AtomicU32,
+    rms: AtomicU32,
+}
+
+/// What the host is sending, for display
+#[derive(Debug, Clone, Copy, Serialize, Default)]
+pub struct HostAudioStats {
+    pub packets_sent: u64,
+    /// Recent peak per channel, 0.0 to 1.0, after the master gain
+    pub peak_left: f32,
+    pub peak_right: f32,
+    /// Recent RMS level, 0.0 to 1.0
+    pub rms: f32,
+}
+
+fn store_f32(cell: &AtomicU32, value: f32) {
+    cell.store(value.to_bits(), Ordering::Relaxed);
+}
+
+fn load_f32(cell: &AtomicU32) -> f32 {
+    f32::from_bits(cell.load(Ordering::Relaxed))
+}
+
+/// Host side: sends packets to the clients and plays them locally, both on
+/// the same timeline.
 pub struct HostPipeline {
     tasks: Vec<JoinHandle<()>>,
+    jitter: Arc<Mutex<JitterBuffer>>,
+    monitor: Option<SharedSampleBuffer>,
+    /// Master gain applied to everything sent, as f32 bits
+    gain: Arc<AtomicU32>,
+    /// Delay of the host's own speakers, for aligning them with the others
+    monitor_delay_ns: Arc<AtomicI64>,
+    stats: Arc<HostStats>,
 }
 
 impl HostPipeline {
@@ -106,44 +158,143 @@ impl HostPipeline {
     /// the host should stay silent.
     pub fn start(
         server: Arc<StreamServer>,
+        packets: UnboundedReceiver<AudioPacket>,
+        monitor: Option<SharedSampleBuffer>,
+    ) -> Self {
+        Self::start_with(Some(server), packets, monitor)
+    }
+
+    /// Play `packets` on this computer only, on schedule (previewing a file)
+    pub fn start_local(packets: UnboundedReceiver<AudioPacket>, monitor: SharedSampleBuffer) -> Self {
+        Self::start_with(None, packets, Some(monitor))
+    }
+
+    fn start_with(
+        server: Option<Arc<StreamServer>>,
         mut packets: UnboundedReceiver<AudioPacket>,
         monitor: Option<SharedSampleBuffer>,
     ) -> Self {
         enable_precise_timers();
         let jitter = Arc::new(Mutex::new(JitterBuffer::new(0, 5000, 20)));
+        let gain = Arc::new(AtomicU32::new(1.0f32.to_bits()));
+        let monitor_delay_ns = Arc::new(AtomicI64::new(0));
+        let stats = Arc::new(HostStats::default());
         let mut tasks = Vec::new();
 
-        let fan_out_jitter = jitter.clone();
-        let has_monitor = monitor.is_some();
-        tasks.push(tokio::spawn(async move {
-            while let Some(packet) = packets.recv().await {
-                if let Err(e) = server.broadcast_audio(&packet) {
-                    warn!("Could not send audio packet: {}", e);
-                }
-                if has_monitor {
-                    fan_out_jitter.lock().unwrap().push(packet);
-                }
-            }
-            info!("Audio source ended");
-        }));
+        {
+            let jitter = jitter.clone();
+            let gain = gain.clone();
+            let stats = stats.clone();
+            let has_monitor = monitor.is_some();
+            tasks.push(tokio::spawn(async move {
+                while let Some(mut packet) = packets.recv().await {
+                    let g = load_f32(&gain);
+                    if g != 1.0 {
+                        packet.samples.iter_mut().for_each(|s| *s *= g);
+                    }
+                    record_levels(&stats, &packet.samples);
 
-        if let Some(ring) = monitor {
+                    if let Some(server) = &server {
+                        if let Err(e) = server.broadcast_audio(&packet) {
+                            warn!("Could not send audio packet: {}", e);
+                        }
+                        stats.packets_sent.fetch_add(1, Ordering::Relaxed);
+                    }
+                    if has_monitor {
+                        jitter.lock().unwrap().push(packet);
+                    }
+                }
+                info!("Audio source ended");
+            }));
+        }
+
+        if let Some(ring) = monitor.clone() {
+            let jitter = jitter.clone();
+            let monitor_delay_ns = monitor_delay_ns.clone();
             let (sample_rate, channels) = stream_format();
             tasks.push(tokio::spawn(async move {
                 loop {
                     {
+                        let shift = monitor_delay_ns.load(Ordering::Relaxed) as i128;
                         let mut jitter = jitter.lock().unwrap();
                         let mut ring = ring.lock().unwrap();
                         // The host's clock is the timeline: no conversion needed.
-                        release_due(&mut jitter, &mut ring, proto::now_ns(), sample_rate, channels, |ts| ts);
+                        release_due(
+                            &mut jitter,
+                            &mut ring,
+                            proto::now_ns(),
+                            sample_rate,
+                            channels,
+                            |ts| (ts as i128 + shift).max(0) as u64,
+                            |_| {},
+                        );
                     }
                     tokio::time::sleep(SCHEDULER_TICK).await;
                 }
             }));
         }
 
-        Self { tasks }
+        Self {
+            tasks,
+            jitter,
+            monitor,
+            gain,
+            monitor_delay_ns,
+            stats,
+        }
     }
+
+    /// Master gain for everything sent, 0.0 to 2.0 (+6 dB)
+    pub fn set_gain(&self, gain: f32) {
+        let gain = if gain.is_finite() { gain.clamp(0.0, 2.0) } else { 1.0 };
+        store_f32(&self.gain, gain);
+    }
+
+    pub fn gain(&self) -> f32 {
+        load_f32(&self.gain)
+    }
+
+    /// Delay the host's own speakers, like `SpeakerSettings::delay_ms` does
+    /// for the others
+    pub fn set_monitor_delay_ms(&self, delay_ms: f32) {
+        self.monitor_delay_ns.store(delay_ns(delay_ms), Ordering::Relaxed);
+    }
+
+    pub fn monitor_delay_ms(&self) -> f32 {
+        self.monitor_delay_ns.load(Ordering::Relaxed) as f32 / 1_000_000.0
+    }
+
+    /// Drop everything queued for the host's own speakers (pause, seek, stop)
+    pub fn flush(&self) {
+        self.jitter.lock().unwrap().clear();
+        if let Some(ring) = &self.monitor {
+            ring.lock().unwrap().clear();
+        }
+    }
+
+    pub fn stats(&self) -> HostAudioStats {
+        HostAudioStats {
+            packets_sent: self.stats.packets_sent.load(Ordering::Relaxed),
+            peak_left: load_f32(&self.stats.peak_left),
+            peak_right: load_f32(&self.stats.peak_right),
+            rms: load_f32(&self.stats.rms),
+        }
+    }
+}
+
+/// Keep a meter that jumps up at once and falls back gradually
+fn record_levels(stats: &HostStats, samples: &[f32]) {
+    let (mut peak_l, mut peak_r, mut sum) = (0.0f32, 0.0f32, 0.0f32);
+    for frame in samples.chunks_exact(2) {
+        peak_l = peak_l.max(frame[0].abs());
+        peak_r = peak_r.max(frame[1].abs());
+        sum += frame[0] * frame[0] + frame[1] * frame[1];
+    }
+    let rms = (sum / samples.len().max(1) as f32).sqrt();
+    let fall = |cell: &AtomicU32, now: f32| store_f32(cell, now.max(load_f32(cell) * 0.85));
+    fall(&stats.peak_left, peak_l);
+    fall(&stats.peak_right, peak_r);
+    fall(&stats.rms, rms);
 }
 
 impl Drop for HostPipeline {
@@ -159,6 +310,8 @@ impl Drop for HostPipeline {
 pub struct ClientSnapshot {
     /// False once the host has gone away
     pub connected: bool,
+    /// Why the connection ended, when the host said (e.g. it removed us)
+    pub ended_reason: Option<String>,
     pub sync_state: SyncState,
     /// True once audio is being scheduled (enough clock measurements taken)
     pub ready: bool,
@@ -168,10 +321,15 @@ pub struct ClientSnapshot {
     pub drift_ms_per_sec: f64,
     /// Audio waiting in the jitter buffer, in milliseconds
     pub buffer_ms: f64,
+    pub packets_received: u64,
     /// Packets discarded because they arrived too late to play in time
     pub late_drops: u64,
     /// Manual adjustment: positive plays later, negative earlier
     pub trim_ms: i64,
+    /// How the host set this speaker up
+    pub settings: SpeakerSettings,
+    /// Delay of the sound card, as it reports it
+    pub output_latency_ms: Option<f32>,
 }
 
 /// Client side: receives packets, keeps a clock offset to the host, and
@@ -180,41 +338,70 @@ pub struct ClientPipeline {
     sync: Arc<Mutex<ClockSync>>,
     jitter: Arc<Mutex<JitterBuffer>>,
     connected: Arc<AtomicBool>,
+    ended_reason: Arc<Mutex<Option<String>>>,
     trim_ns: Arc<AtomicI64>,
+    settings: Arc<Mutex<SpeakerSettings>>,
+    packets_received: Arc<AtomicU64>,
+    player: PlayerHandle,
     tasks: Vec<JoinHandle<()>>,
 }
 
 impl ClientPipeline {
-    pub fn start(conn: Connection, ring: SharedSampleBuffer, clock: LocalClock) -> Self {
+    /// Play the session arriving on `conn` through `player`.
+    pub fn start(conn: Connection, player: PlayerHandle, clock: LocalClock) -> Self {
         enable_precise_timers();
         let Connection {
             mut incoming,
             outgoing,
             ..
         } = conn;
+        let ring = player.buffer();
 
         let sync = Arc::new(Mutex::new(ClockSync::new()));
         let jitter = Arc::new(Mutex::new(JitterBuffer::new(50, 1000, 20)));
         let connected = Arc::new(AtomicBool::new(true));
+        let ended_reason = Arc::new(Mutex::new(None));
         let trim_ns = Arc::new(AtomicI64::new(0));
+        let settings = Arc::new(Mutex::new(SpeakerSettings::default()));
+        let packets_received = Arc::new(AtomicU64::new(0));
         let mut tasks = Vec::new();
 
-        // Receive audio and clock-sync answers.
+        // Receive audio, clock-sync answers and instructions from the host.
         {
             let sync = sync.clone();
             let jitter = jitter.clone();
             let connected = connected.clone();
+            let ended_reason = ended_reason.clone();
+            let settings = settings.clone();
+            let packets_received = packets_received.clone();
+            let player = player.clone();
+            let ring = ring.clone();
             tasks.push(tokio::spawn(async move {
                 while let Some(received) = incoming.recv().await {
                     match received.message {
-                        Message::AudioData(packet) => jitter.lock().unwrap().push(packet),
+                        Message::AudioData(packet) => {
+                            packets_received.fetch_add(1, Ordering::Relaxed);
+                            jitter.lock().unwrap().push(packet);
+                        }
                         Message::SyncResponse(resp) => sync.lock().unwrap().add_measurement(
                             resp.client_send_time,
                             resp.host_recv_time,
                             resp.host_send_time,
                             clock.from_system(received.received_at_ns),
                         ),
-                        Message::Disconnect | Message::Stop => break,
+                        Message::SpeakerSettings(new) => *settings.lock().unwrap() = new,
+                        Message::TestTone(tone) => player.play_tone(tone.frequency_hz, tone.duration_ms),
+                        // The host paused, stopped or jumped elsewhere in the
+                        // file: what is queued here is no longer wanted.
+                        Message::Pause | Message::Stop | Message::Seek(_) => {
+                            jitter.lock().unwrap().clear();
+                            ring.lock().unwrap().clear();
+                        }
+                        Message::Error(e) if e.code == proto::error_codes::REMOVED => {
+                            *ended_reason.lock().unwrap() = Some(e.message);
+                            break;
+                        }
+                        Message::Disconnect => break,
                         _ => {}
                     }
                 }
@@ -222,12 +409,14 @@ impl ClientPipeline {
                 connected.store(false, Ordering::Relaxed);
                 sync.lock().unwrap().mark_lost();
                 jitter.lock().unwrap().clear();
+                ring.lock().unwrap().clear();
             }));
         }
 
         // Keep measuring the clock offset: quickly at first, then about once a second.
         {
             let sync = sync.clone();
+            let outgoing = outgoing.clone();
             tasks.push(tokio::spawn(async move {
                 loop {
                     let request = Message::SyncRequest(proto::SyncRequest {
@@ -242,11 +431,43 @@ impl ClientPipeline {
             }));
         }
 
+        // Tell the host how this speaker is doing.
+        {
+            let sync = sync.clone();
+            let jitter = jitter.clone();
+            let packets_received = packets_received.clone();
+            let player = player.clone();
+            tasks.push(tokio::spawn(async move {
+                loop {
+                    tokio::time::sleep(REPORT_INTERVAL).await;
+                    let (diagnostics, synced) = {
+                        let sync = sync.lock().unwrap();
+                        (sync.diagnostics(), sync.is_ready())
+                    };
+                    let buffer = jitter.lock().unwrap().stats();
+                    let report = SpeakerReport {
+                        synced,
+                        clock_offset_ms: diagnostics.offset_ms as f32,
+                        rtt_ms: diagnostics.rtt_ms as f32,
+                        drift_ms_per_s: diagnostics.drift_ms_per_sec as f32,
+                        buffer_ms: buffer.level_ms as f32,
+                        output_latency_ms: player.output_latency_ms().unwrap_or(-1.0),
+                        packets_received: packets_received.load(Ordering::Relaxed),
+                        packets_dropped: buffer.late_drops,
+                    };
+                    if outgoing.send(Message::SpeakerReport(report)).await.is_err() {
+                        break;
+                    }
+                }
+            }));
+        }
+
         // Play each packet when its time comes.
         {
             let sync = sync.clone();
             let jitter = jitter.clone();
             let trim_ns = trim_ns.clone();
+            let settings = settings.clone();
             let (sample_rate, channels) = stream_format();
             tasks.push(tokio::spawn(async move {
                 loop {
@@ -257,12 +478,22 @@ impl ClientPipeline {
                         sync.is_ready().then(|| sync.offset_ns())
                     };
                     if let Some(offset_ns) = offset_ns {
-                        let shift = trim_ns.load(Ordering::Relaxed) as i128 - offset_ns as i128;
+                        let current = *settings.lock().unwrap();
+                        let shift = trim_ns.load(Ordering::Relaxed) as i128 + delay_ns(current.delay_ms) as i128
+                            - offset_ns as i128;
                         let to_local = |host_ts: u64| (host_ts as i128 + shift).max(0) as u64;
 
                         let mut jitter = jitter.lock().unwrap();
                         let mut ring = ring.lock().unwrap();
-                        release_due(&mut jitter, &mut ring, clock.now_ns(), sample_rate, channels, to_local);
+                        release_due(
+                            &mut jitter,
+                            &mut ring,
+                            clock.now_ns(),
+                            sample_rate,
+                            channels,
+                            to_local,
+                            |samples| apply_speaker_settings(samples, &current),
+                        );
                     }
                     tokio::time::sleep(SCHEDULER_TICK).await;
                 }
@@ -273,7 +504,11 @@ impl ClientPipeline {
             sync,
             jitter,
             connected,
+            ended_reason,
             trim_ns,
+            settings,
+            packets_received,
+            player,
             tasks,
         }
     }
@@ -292,6 +527,11 @@ impl ClientPipeline {
         applied
     }
 
+    /// The player this pipeline plays through
+    pub fn player(&self) -> &PlayerHandle {
+        &self.player
+    }
+
     pub fn snapshot(&self) -> ClientSnapshot {
         let (diagnostics, ready) = {
             let sync = self.sync.lock().unwrap();
@@ -302,14 +542,18 @@ impl ClientPipeline {
 
         ClientSnapshot {
             connected,
+            ended_reason: self.ended_reason.lock().unwrap().clone(),
             sync_state: diagnostics.state,
             ready: ready && connected,
             offset_ms: diagnostics.offset_ms,
             rtt_ms: diagnostics.rtt_ms,
             drift_ms_per_sec: diagnostics.drift_ms_per_sec,
             buffer_ms: buffer.level_ms,
+            packets_received: self.packets_received.load(Ordering::Relaxed),
             late_drops: buffer.late_drops,
             trim_ms: self.trim_ns.load(Ordering::Relaxed) / 1_000_000,
+            settings: *self.settings.lock().unwrap(),
+            output_latency_ms: self.player.output_latency_ms(),
         }
     }
 }

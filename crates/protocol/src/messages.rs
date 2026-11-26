@@ -20,6 +20,9 @@ pub enum MessageType {
     Stop = 0x22,
     Seek = 0x23,
     Volume = 0x24,
+    SpeakerSettings = 0x25,
+    TestTone = 0x26,
+    SpeakerReport = 0x27,
     Heartbeat = 0x30,
     Disconnect = 0x31,
     Error = 0xFF,
@@ -39,6 +42,9 @@ impl MessageType {
             0x22 => Some(Self::Stop),
             0x23 => Some(Self::Seek),
             0x24 => Some(Self::Volume),
+            0x25 => Some(Self::SpeakerSettings),
+            0x26 => Some(Self::TestTone),
+            0x27 => Some(Self::SpeakerReport),
             0x30 => Some(Self::Heartbeat),
             0x31 => Some(Self::Disconnect),
             0xFF => Some(Self::Error),
@@ -183,6 +189,88 @@ pub struct SeekMessage {
     pub position: u64,
 }
 
+/// Which part of the stereo stream a speaker plays
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[repr(u8)]
+pub enum ChannelMode {
+    /// Left and right as they are
+    #[default]
+    Stereo = 0,
+    /// The left channel on both outputs (a dedicated left speaker)
+    Left = 1,
+    /// The right channel on both outputs (a dedicated right speaker)
+    Right = 2,
+    /// (L + R) / 2 on both outputs (a centre or fill speaker)
+    Mono = 3,
+}
+
+impl ChannelMode {
+    pub fn from_u8(value: u8) -> Option<Self> {
+        match value {
+            0 => Some(Self::Stereo),
+            1 => Some(Self::Left),
+            2 => Some(Self::Right),
+            3 => Some(Self::Mono),
+            _ => None,
+        }
+    }
+}
+
+/// How one speaker plays the stream, set by the host (host → speaker)
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct SpeakerSettings {
+    /// Gain, 0.0 to 1.0
+    pub volume: f32,
+    /// Silenced, by its own mute or because another speaker is soloed
+    pub muted: bool,
+    pub channel_mode: ChannelMode,
+    /// Plays this much later (negative: earlier), in milliseconds, to make
+    /// up for the speaker's distance from the listener
+    pub delay_ms: f32,
+    /// Waveform flipped (s = -s)
+    pub phase_inverted: bool,
+    /// -1.0 (left only) to +1.0 (right only)
+    pub balance: f32,
+}
+
+impl Default for SpeakerSettings {
+    fn default() -> Self {
+        Self {
+            volume: 1.0,
+            muted: false,
+            channel_mode: ChannelMode::Stereo,
+            delay_ms: 0.0,
+            phase_inverted: false,
+            balance: 0.0,
+        }
+    }
+}
+
+/// Play a sine tone so the speaker can be found in the room (host → speaker)
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TestTone {
+    pub frequency_hz: f32,
+    pub duration_ms: u32,
+}
+
+/// How a speaker is doing, sent to the host about once a second
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
+pub struct SpeakerReport {
+    /// Enough clock measurements to play on schedule
+    pub synced: bool,
+    /// Host clock minus speaker clock
+    pub clock_offset_ms: f32,
+    pub rtt_ms: f32,
+    pub drift_ms_per_s: f32,
+    /// Audio waiting in the jitter buffer
+    pub buffer_ms: f32,
+    /// Time from handing audio to the sound card until it is heard, as the
+    /// sound card reports it; negative if unknown
+    pub output_latency_ms: f32,
+    pub packets_received: u64,
+    pub packets_dropped: u64,
+}
+
 /// Heartbeat keepalive
 #[derive(Debug, Clone, Copy)]
 pub struct HeartbeatMessage {
@@ -204,6 +292,8 @@ pub mod error_codes {
     pub const STREAM_NOT_FOUND: u8 = 0x03;
     pub const INTERNAL_ERROR: u8 = 0x04;
     pub const INVALID_CODE: u8 = 0x05;
+    /// The host removed this speaker from the session
+    pub const REMOVED: u8 = 0x06;
 }
 
 /// All possible protocol messages
@@ -220,6 +310,9 @@ pub enum Message {
     Stop,
     Seek(SeekMessage),
     Volume(VolumeMessage),
+    SpeakerSettings(SpeakerSettings),
+    TestTone(TestTone),
+    SpeakerReport(SpeakerReport),
     Heartbeat(HeartbeatMessage),
     Disconnect,
     Error(ErrorMessage),
@@ -239,6 +332,9 @@ impl Message {
             Message::Stop => MessageType::Stop,
             Message::Seek(_) => MessageType::Seek,
             Message::Volume(_) => MessageType::Volume,
+            Message::SpeakerSettings(_) => MessageType::SpeakerSettings,
+            Message::TestTone(_) => MessageType::TestTone,
+            Message::SpeakerReport(_) => MessageType::SpeakerReport,
             Message::Heartbeat(_) => MessageType::Heartbeat,
             Message::Disconnect => MessageType::Disconnect,
             Message::Error(_) => MessageType::Error,

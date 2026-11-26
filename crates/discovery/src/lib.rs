@@ -303,6 +303,49 @@ fn scan_range(ip: Ipv4Addr, netmask: Ipv4Addr) -> Vec<Ipv4Addr> {
         .collect()
 }
 
+/// Every SyncSpeaker session that answers on the local network within
+/// `timeout`, calling `found` for each as soon as it answers.
+pub fn browse_sessions(timeout: Duration, mut found: impl FnMut(&DiscoveredHost)) -> Result<Vec<DiscoveredHost>> {
+    let daemon = new_daemon()?;
+    let events = daemon
+        .browse(SERVICE_TYPE)
+        .context("Failed to browse the local network")?;
+
+    let deadline = Instant::now() + timeout;
+    let mut sessions: Vec<DiscoveredHost> = Vec::new();
+    while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
+        match events.recv_timeout(remaining) {
+            Ok(ServiceEvent::ServiceResolved(service)) => {
+                let Some(code) = service.get_property_val_str(TXT_CODE).and_then(normalize_code) else {
+                    continue;
+                };
+                let addresses = rank_addresses(service.get_addresses().iter().copied());
+                if addresses.is_empty() || sessions.iter().any(|s| s.code == code) {
+                    continue;
+                }
+                let host = DiscoveredHost {
+                    name: service
+                        .get_property_val_str(TXT_NAME)
+                        .unwrap_or("SyncSpeaker host")
+                        .to_string(),
+                    addresses,
+                    port: service.get_port(),
+                    code,
+                    protocol_version: service.get_property_val_str(TXT_VERSION).and_then(|v| v.parse().ok()),
+                };
+                found(&host);
+                sessions.push(host);
+            }
+            Ok(_) => {}
+            Err(_) => break,
+        }
+    }
+
+    let _ = daemon.stop_browse(SERVICE_TYPE);
+    shut_down(&daemon);
+    Ok(sessions)
+}
+
 /// Keep IPv4 addresses only (the host listens on IPv4) and put the ones most
 /// likely to be reachable first: ordinary private LAN addresses, then
 /// anything else, then self-assigned link-local addresses.

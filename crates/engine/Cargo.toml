@@ -14,5 +14,8 @@ syncspeaker-network = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
 serde = { workspace = true }
+uuid = { workspace = true }
+anyhow = { workspace = true }
 
 [dev-dependencies]
+hound = { workspace = true }

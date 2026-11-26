@@ -11,6 +11,7 @@ syncspeaker-protocol = { workspace = true }
 syncspeaker-sync = { workspace = true }
 cpal = { workspace = true }
 hound = { workspace = true }
+serde = { workspace = true }
 anyhow = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }

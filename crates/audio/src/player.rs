@@ -4,8 +4,10 @@
 //! Provides a callback-driven audio pipeline that pulls samples
 //! from a shared ring buffer.
 
-use std::sync::{Arc, Mutex};
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use anyhow::{Context, Result};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use tracing::{error, info};
@@ -68,14 +70,102 @@ pub fn new_sample_buffer() -> SharedSampleBuffer {
     Arc::new(Mutex::new(VecDeque::with_capacity(48000 * 2))) // 0.5s buffer
 }
 
+/// Loudness of the test tone (full scale is 1.0)
+const TONE_LEVEL: f32 = 0.25;
+
+/// A sine tone mixed into the output, so a speaker can be found in the room
+#[derive(Debug, Clone, Copy)]
+struct Tone {
+    frequency_hz: f32,
+    remaining_s: f32,
+    phase: f32,
+}
+
+/// What the rest of the app shares with a player: the audio it plays, its
+/// volume, test tones, and the latency it measures.
+///
+/// Outlives the player itself. To move to another output device, start a new
+/// player with the same handle: it carries on with the same audio.
+#[derive(Clone)]
+pub struct PlayerHandle {
+    buffer: SharedSampleBuffer,
+    volume: Arc<Mutex<f32>>,
+    tone: Arc<Mutex<Option<Tone>>>,
+    /// Output latency in microseconds as the sound card reports it, or
+    /// `u32::MAX` while unknown
+    latency_us: Arc<AtomicU32>,
+}
+
+impl Default for PlayerHandle {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PlayerHandle {
+    pub fn new() -> Self {
+        Self {
+            buffer: new_sample_buffer(),
+            volume: Arc::new(Mutex::new(1.0)),
+            tone: Arc::new(Mutex::new(None)),
+            latency_us: Arc::new(AtomicU32::new(u32::MAX)),
+        }
+    }
+
+    /// The ring the player plays from: interleaved 48 kHz stereo f32
+    pub fn buffer(&self) -> SharedSampleBuffer {
+        self.buffer.clone()
+    }
+
+    /// Volume, 0.0 to 1.0
+    pub fn set_volume(&self, volume: f32) {
+        if let Ok(mut v) = self.volume.lock() {
+            *v = volume.clamp(0.0, 1.0);
+        }
+    }
+
+    pub fn volume(&self) -> f32 {
+        self.volume.lock().map(|v| *v).unwrap_or(1.0)
+    }
+
+    /// Mix a sine tone into the output, on top of whatever is playing
+    pub fn play_tone(&self, frequency_hz: f32, duration_ms: u32) {
+        if let Ok(mut tone) = self.tone.lock() {
+            *tone = Some(Tone {
+                frequency_hz: frequency_hz.clamp(20.0, 20_000.0),
+                remaining_s: duration_ms as f32 / 1000.0,
+                phase: 0.0,
+            });
+        }
+    }
+
+    pub fn tone_playing(&self) -> bool {
+        self.tone.lock().map(|t| t.is_some()).unwrap_or(false)
+    }
+
+    /// Delay between handing audio to the sound card and it being heard, as
+    /// the sound card reports it. `None` until playback has started.
+    pub fn output_latency_ms(&self) -> Option<f32> {
+        match self.latency_us.load(Ordering::Relaxed) {
+            u32::MAX => None,
+            us => Some(us as f32 / 1000.0),
+        }
+    }
+
+    fn record_latency(&self, latency: Duration) {
+        let us = latency.as_micros().min(u32::MAX as u128 - 1) as u32;
+        self.latency_us.store(us, Ordering::Relaxed);
+    }
+}
+
 /// Turns the ring buffer's 48 kHz stereo stream into whatever the output
 /// device wants, while holding the ring at its target depth.
 ///
 /// Kept separate from the device code so it can be tested without hardware.
 pub struct Renderer {
-    buffer: SharedSampleBuffer,
-    volume: Arc<Mutex<f32>>,
+    handle: PlayerHandle,
     source_sample_rate: f32,
+    dest_sample_rate: f32,
     source_channels: usize,
     dest_channels: usize,
     /// Source frames consumed per output frame when the ring is on target
@@ -87,17 +177,11 @@ pub struct Renderer {
 }
 
 impl Renderer {
-    pub fn new(
-        buffer: SharedSampleBuffer,
-        volume: Arc<Mutex<f32>>,
-        source: &AudioConfig,
-        dest_sample_rate: u32,
-        dest_channels: u16,
-    ) -> Self {
+    pub fn new(handle: PlayerHandle, source: &AudioConfig, dest_sample_rate: u32, dest_channels: u16) -> Self {
         Self {
-            buffer,
-            volume,
+            handle,
             source_sample_rate: source.sample_rate as f32,
+            dest_sample_rate: dest_sample_rate.max(1) as f32,
             // The stream is mono or stereo; `last` holds one frame of it.
             source_channels: (source.channels as usize).clamp(1, 2),
             dest_channels: dest_channels.max(1) as usize,
@@ -112,8 +196,9 @@ impl Renderer {
     where
         T: cpal::FromSample<f32>,
     {
-        let vol = self.volume.lock().map(|v| *v).unwrap_or(1.0);
-        let mut buf = self.buffer.lock().unwrap();
+        let vol = self.handle.volume();
+        let mut tone_slot = self.handle.tone.lock().unwrap();
+        let mut buf = self.handle.buffer.lock().unwrap();
 
         // Hold the ring at its target depth
         let target_depth = self.source_sample_rate
@@ -147,6 +232,18 @@ impl Renderer {
                 out[1] = out[0];
             }
 
+            if let Some(tone) = tone_slot.as_mut() {
+                let sample = TONE_LEVEL * vol * tone.phase.sin();
+                out[0] += sample;
+                out[1] += sample;
+                tone.phase = (tone.phase + std::f32::consts::TAU * tone.frequency_hz / self.dest_sample_rate)
+                    % std::f32::consts::TAU;
+                tone.remaining_s -= 1.0 / self.dest_sample_rate;
+                if tone.remaining_s <= 0.0 {
+                    *tone_slot = None;
+                }
+            }
+
             if frame.len() == 1 {
                 // Mono device: both stream channels, mixed
                 frame[0] = T::from_sample_((out[0] + out[1]) * 0.5);
@@ -164,8 +261,7 @@ impl Renderer {
 pub struct AudioPlayer {
     stream: Option<cpal::Stream>,
     config: AudioConfig,
-    buffer: SharedSampleBuffer,
-    volume: Arc<Mutex<f32>>,
+    handle: PlayerHandle,
     /// Optional specific output device name (None = use system default)
     device_name: Option<String>,
 }
@@ -173,33 +269,39 @@ pub struct AudioPlayer {
 impl AudioPlayer {
     /// Create a new audio player (uses system default output device)
     pub fn new(config: AudioConfig) -> Self {
-        Self {
-            stream: None,
-            config,
-            buffer: new_sample_buffer(),
-            volume: Arc::new(Mutex::new(1.0)),
-            device_name: None,
-        }
+        Self::with_handle(config, None, PlayerHandle::new())
     }
 
     /// Create a new audio player that targets a specific output device by name
     pub fn new_with_device(config: AudioConfig, device_name: String) -> Self {
-        let mut player = Self::new(config);
-        player.device_name = Some(device_name);
-        player
+        Self::with_handle(config, Some(device_name), PlayerHandle::new())
+    }
+
+    /// A player that plays from an existing handle, for example to carry on
+    /// the same audio on another device (`None` = system default)
+    pub fn with_handle(config: AudioConfig, device_name: Option<String>, handle: PlayerHandle) -> Self {
+        Self {
+            stream: None,
+            config,
+            handle,
+            device_name,
+        }
     }
 
     /// Get a reference to the shared sample buffer.
     /// Push interleaved f32 samples into this buffer; the audio callback will consume them.
     pub fn buffer(&self) -> SharedSampleBuffer {
-        self.buffer.clone()
+        self.handle.buffer()
+    }
+
+    /// The handle shared with the rest of the app
+    pub fn handle(&self) -> PlayerHandle {
+        self.handle.clone()
     }
 
     /// Set volume (0.0 to 1.0)
     pub fn set_volume(&self, vol: f32) {
-        if let Ok(mut v) = self.volume.lock() {
-            *v = vol.clamp(0.0, 1.0);
-        }
+        self.handle.set_volume(vol);
     }
 
     /// Open and start the audio output stream
@@ -234,13 +336,7 @@ impl AudioPlayer {
             supported.sample_format()
         );
 
-        let renderer = Renderer::new(
-            self.buffer.clone(),
-            self.volume.clone(),
-            &self.config,
-            config.sample_rate.0,
-            config.channels,
-        );
+        let renderer = Renderer::new(self.handle.clone(), &self.config, config.sample_rate.0, config.channels);
 
         let stream = match supported.sample_format() {
             cpal::SampleFormat::F32 => build_stream::<f32>(&device, &config, renderer),
@@ -273,7 +369,7 @@ impl AudioPlayer {
 
     /// Get the number of samples currently buffered
     pub fn buffered_samples(&self) -> usize {
-        self.buffer.lock().map(|b| b.len()).unwrap_or(0)
+        self.handle.buffer.lock().map(|b| b.len()).unwrap_or(0)
     }
 }
 
@@ -293,7 +389,13 @@ where
 {
     device.build_output_stream(
         config,
-        move |data: &mut [T], _info: &cpal::OutputCallbackInfo| renderer.render(data),
+        move |data: &mut [T], info: &cpal::OutputCallbackInfo| {
+            let timestamp = info.timestamp();
+            if let Some(latency) = timestamp.playback.duration_since(&timestamp.callback) {
+                renderer.handle.record_latency(latency);
+            }
+            renderer.render(data)
+        },
         |err| error!("Audio stream error: {}", err),
         None,
     )
@@ -307,15 +409,16 @@ mod tests {
 
     /// A renderer over a ring holding `frames` stereo frames of (left, right).
     fn renderer(frames: usize, left: f32, right: f32, dest_rate: u32, dest_channels: u16) -> Renderer {
-        let ring = new_sample_buffer();
+        let handle = PlayerHandle::new();
         {
+            let ring = handle.buffer();
             let mut ring = ring.lock().unwrap();
             for _ in 0..frames {
                 ring.push_back(left);
                 ring.push_back(right);
             }
         }
-        Renderer::new(ring, Arc::new(Mutex::new(1.0)), &STEREO_48K, dest_rate, dest_channels)
+        Renderer::new(handle, &STEREO_48K, dest_rate, dest_channels)
     }
 
     #[test]
@@ -364,10 +467,10 @@ mod tests {
         // A 96 kHz device asks for twice as many frames per second, so 0.1 s
         // of device output must use up about 0.1 s of the 48 kHz stream.
         let mut r = renderer(48_000, 0.1, 0.1, 96_000, 2);
-        let before = r.buffer.lock().unwrap().len();
+        let before = r.handle.buffer.lock().unwrap().len();
         let mut out = vec![0.0f32; 2 * 9_600];
         r.render(&mut out);
-        let used_frames = (before - r.buffer.lock().unwrap().len()) / 2;
+        let used_frames = (before - r.handle.buffer.lock().unwrap().len()) / 2;
         // Within the ±1% the level control may add.
         assert!((4_750..=4_850).contains(&used_frames), "{used_frames}");
     }
@@ -381,9 +484,48 @@ mod tests {
     }
 
     #[test]
+    fn a_test_tone_plays_over_silence_for_its_duration() {
+        let mut r = renderer(0, 0.0, 0.0, 48_000, 2);
+        r.handle.play_tone(440.0, 100);
+        assert!(r.handle.tone_playing());
+
+        // 50 ms in: a tone at the tone level, on both channels
+        let mut out = vec![0.0f32; 2 * 2_400];
+        r.render(&mut out);
+        let peak = out.iter().fold(0.0f32, |m, s| m.max(s.abs()));
+        assert!((peak - TONE_LEVEL).abs() < 0.01, "peak {peak}");
+        assert!(out.chunks(2).all(|f| f[0] == f[1]));
+        assert!(r.handle.tone_playing());
+
+        // After 100 ms it has stopped by itself.
+        let mut out = vec![0.0f32; 2 * 4_800];
+        r.render(&mut out);
+        assert!(!r.handle.tone_playing());
+        assert!(out[2 * 4_000..].iter().all(|s| *s == 0.0));
+    }
+
+    #[test]
+    fn the_test_tone_follows_the_volume() {
+        let mut r = renderer(0, 0.0, 0.0, 44_100, 2);
+        r.handle.set_volume(0.0);
+        r.handle.play_tone(1000.0, 200);
+        let mut out = vec![0.0f32; 2 * 2_000];
+        r.render(&mut out);
+        assert!(out.iter().all(|s| *s == 0.0));
+    }
+
+    #[test]
+    fn latency_is_unknown_until_measured() {
+        let handle = PlayerHandle::new();
+        assert_eq!(handle.output_latency_ms(), None);
+        handle.record_latency(Duration::from_micros(12_500));
+        assert_eq!(handle.output_latency_ms(), Some(12.5));
+    }
+
+    #[test]
     fn volume_scales_the_output() {
         let mut r = renderer(4800, 0.8, 0.8, 48_000, 2);
-        *r.volume.lock().unwrap() = 0.5;
+        r.handle.set_volume(0.5);
         let mut out = vec![0.0f32; 960];
         r.render(&mut out);
         assert!((out[200] - 0.4).abs() < 1e-4, "{}", out[200]);

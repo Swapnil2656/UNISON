@@ -12,7 +12,7 @@ pub use codec::*;
 pub use error::*;
 
 /// Protocol version
-pub const PROTOCOL_VERSION: u8 = 2;
+pub const PROTOCOL_VERSION: u8 = 3;
 
 /// Magic bytes: "SS" (SyncSpeaker)
 pub const MAGIC: [u8; 2] = [0x53, 0x53];

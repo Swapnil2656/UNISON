@@ -11,7 +11,7 @@ use std::time::Duration;
 use serde::Serialize;
 use syncspeaker_audio as audio;
 use syncspeaker_discovery::{self as discovery, JoinTarget};
-use syncspeaker_engine::{ClientPipeline, ClientSnapshot, HostPipeline, LocalClock};
+use syncspeaker_engine::{ClientPipeline, ClientSnapshot, FilePlayer, HostAudioStats, HostPipeline, LocalClock, SpeakerMixer, Transport};
 use syncspeaker_network::{self as network, ConnectError, Connection, StreamClient, StreamServer};
 use syncspeaker_protocol as proto;
 use tokio::task::JoinHandle;
@@ -35,7 +35,7 @@ const DEVICE_TIMEOUT: Duration = Duration::from_secs(10);
 // Session state
 // ─────────────────────────────────────────────────────────────────────────
 
-enum Session {
+pub(crate) enum Session {
     Idle,
     /// A start or join is in progress
     Starting,
@@ -43,16 +43,16 @@ enum Session {
     Client(ClientSession),
 }
 
-static SESSION: Mutex<Session> = Mutex::new(Session::Idle);
+pub(crate) static SESSION: Mutex<Session> = Mutex::new(Session::Idle);
 
 /// Claims the session slot while a start/join is in progress and gives it
 /// back if that fails, so a failed attempt never leaves the app stuck.
-struct StartGuard {
+pub(crate) struct StartGuard {
     committed: bool,
 }
 
 impl StartGuard {
-    fn claim() -> Result<Self, String> {
+    pub(crate) fn claim() -> Result<Self, String> {
         let mut session = SESSION.lock().unwrap();
         match *session {
             Session::Idle => {
@@ -91,36 +91,61 @@ enum RelayState {
     Failed { reason: String },
 }
 
-struct HostSession {
-    code: String,
-    server: Arc<StreamServer>,
+/// What the host is sharing
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum SourceKind {
+    /// Everything this computer plays, captured by the system
+    System,
+    /// A loopback device such as BlackHole
+    Device,
+    /// A WAV file
+    File,
+}
+
+pub(crate) struct HostSession {
+    pub(crate) code: String,
+    pub(crate) server: Arc<StreamServer>,
+    pub(crate) source_kind: SourceKind,
+    /// Plays the WAV file being shared, if that is the source
+    pub(crate) file: Option<FilePlayer>,
+    /// Per-speaker settings, kept in step with the speakers
+    pub(crate) mixer: Arc<SpeakerMixer>,
+    /// The host's own speakers
+    pub(crate) monitor: audio::PlayerHandle,
     /// Keeps the session visible on the local network; `None` if that failed
     advertiser: Option<discovery::ServiceAdvertiser>,
     discovery_error: Option<String>,
-    input_device: String,
-    output_device: String,
+    pub(crate) input_device: String,
+    pub(crate) output_device: String,
     /// Whether the capture device can also be the system's sound output
     /// (true for loopback devices such as BlackHole)
     can_route_system_sound: bool,
     /// Capturing with the operating system's own capture (no loopback device)
     builtin_capture: bool,
+    /// This computer's speakers play the original live, ahead of the others
+    /// (Windows' built-in capture); SyncSpeaker does not play here
+    pub(crate) original_stays_audible: bool,
     /// The system sound output to put back when hosting stops, if this
     /// session changed it
     restore_output: Option<String>,
-    capture: Arc<audio::CaptureStats>,
-    started_ns: u64,
+    /// Live capture measurements; `None` when sharing a file
+    capture: Option<Arc<audio::CaptureStats>>,
+    pub(crate) started_ns: u64,
     relay: Arc<Mutex<RelayState>>,
     relay_task: Option<JoinHandle<()>>,
-    _pipeline: HostPipeline,
+    pub(crate) pipeline: HostPipeline,
+    /// Master gain in dB, as last set
+    pub(crate) gain_db: f32,
     // Dropping these ends the audio threads.
-    _stop_capture: std_mpsc::Sender<()>,
-    _stop_player: std_mpsc::Sender<()>,
+    _stop_capture: Option<std_mpsc::Sender<()>>,
+    pub(crate) stop_player: std_mpsc::Sender<()>,
 }
 
 impl HostSession {
     /// Send everything this computer plays into the capture device, by
     /// making it the system's sound output. Remembers what to put back.
-    fn route_system_sound(&mut self) -> Result<(), String> {
+    pub(crate) fn route_system_sound(&mut self) -> Result<(), String> {
         if !self.can_route_system_sound {
             return Err(if self.builtin_capture {
                 "This computer's sound is already being shared; nothing needs to be switched.".to_string()
@@ -147,7 +172,7 @@ impl HostSession {
 
     /// Undo `route_system_sound`. Does nothing if this session did not
     /// switch the output, or if it has been changed again since.
-    fn restore_system_sound(&mut self) {
+    pub(crate) fn restore_system_sound(&mut self) {
         let Some(original) = self.restore_output.take() else {
             return;
         };
@@ -172,37 +197,45 @@ impl Drop for HostSession {
     }
 }
 
-struct ClientSession {
-    code: String,
-    host_name: String,
+pub(crate) struct ClientSession {
+    pub(crate) code: String,
+    pub(crate) host_name: String,
     /// How the host was reached, for display
-    route: String,
-    output_device: String,
-    pipeline: ClientPipeline,
-    _stop_player: std_mpsc::Sender<()>,
+    pub(crate) route: String,
+    pub(crate) output_device: String,
+    pub(crate) pipeline: ClientPipeline,
+    /// This computer's own volume and mute, on top of the host's settings
+    pub(crate) local_volume: f32,
+    pub(crate) local_muted: bool,
+    pub(crate) stop_player: std_mpsc::Sender<()>,
+}
+
+impl ClientSession {
+    pub(crate) fn apply_local_volume(&self) {
+        let volume = if self.local_muted { 0.0 } else { self.local_volume };
+        self.pipeline.player().set_volume(volume);
+    }
 }
 
 // ─────────────────────────────────────────────────────────────────────────
 // Audio threads (cpal streams must stay on the thread that created them)
 // ─────────────────────────────────────────────────────────────────────────
 
-/// Start playback on `output_device` (None = system default).
-/// Returns the ring buffer to feed and a handle that stops playback when dropped.
-fn spawn_player(
+/// Play `handle` on `output_device` (None = system default). Dropping the
+/// returned sender stops playback; the handle, and its audio, live on, so a
+/// new player on another device can carry on from it.
+pub(crate) fn spawn_player(
     output_device: Option<String>,
-) -> Result<(audio::SharedSampleBuffer, std_mpsc::Sender<()>), String> {
+    handle: audio::PlayerHandle,
+) -> Result<std_mpsc::Sender<()>, String> {
     let (ready_tx, ready_rx) = std_mpsc::channel();
     let (stop_tx, stop_rx) = std_mpsc::channel::<()>();
 
     std::thread::spawn(move || {
-        let config = audio::AudioConfig::default();
-        let mut player = match output_device {
-            Some(device) => audio::AudioPlayer::new_with_device(config, device),
-            None => audio::AudioPlayer::new(config),
-        };
+        let mut player = audio::AudioPlayer::with_handle(audio::AudioConfig::default(), output_device, handle);
         match player.start() {
             Ok(()) => {
-                let _ = ready_tx.send(Ok(player.buffer()));
+                let _ = ready_tx.send(Ok(()));
                 let _ = stop_rx.recv(); // returns when the session is dropped
                 player.stop();
             }
@@ -212,11 +245,11 @@ fn spawn_player(
         }
     });
 
-    let buffer = ready_rx
+    ready_rx
         .recv_timeout(DEVICE_TIMEOUT)
         .map_err(|_| "The audio output device did not respond.".to_string())?
         .map_err(|e| format!("Could not start audio output: {e}"))?;
-    Ok((buffer, stop_tx))
+    Ok(stop_tx)
 }
 
 /// Where the host's sound comes from. Never a microphone.
@@ -232,7 +265,7 @@ enum CaptureSource {
 impl CaptureSource {
     fn label(&self) -> String {
         match self {
-            Self::ThisComputer => "Everything this computer plays".into(),
+            Self::ThisComputer => audio::builtin_capture_label().into(),
             Self::Device(name) => name.clone(),
         }
     }
@@ -244,8 +277,8 @@ fn no_source_help() -> String {
         "install the free VB-CABLE driver, choose “CABLE Input” as the sound output in Windows settings, \
          and pick “CABLE Output” as the sound to share"
     } else if cfg!(target_os = "linux") {
-        "create a virtual output with `pactl load-module module-null-sink sink_name=syncspeaker`, make it the \
-         default output, and share its monitor"
+        "run PulseAudio or PipeWire with its pactl tool (packages pulseaudio-utils or pipewire-pulse); \
+         SyncSpeaker then sets everything up by itself"
     } else {
         "update to macOS 14.2 or later, or install the free BlackHole driver and pick it as the sound to share"
     };
@@ -295,37 +328,30 @@ fn spawn_capture(
     let (stop_tx, stop_rx) = std_mpsc::channel::<()>();
 
     std::thread::spawn(move || {
-        // The tap lives on this thread, next to the stream reading it, and
-        // goes away after it (normal sound comes back when it does).
-        let tap = match &source {
-            CaptureSource::ThisComputer => match audio::SystemAudioTap::start() {
-                Ok(tap) => Some(tap),
-                Err(e) => {
-                    let _ = ready_tx.send(Err(format!("{e:#}")));
-                    return;
-                }
-            },
-            CaptureSource::Device(_) => None,
-        };
-        let device = match (&source, &tap) {
-            (CaptureSource::Device(name), _) => name.clone(),
-            (CaptureSource::ThisComputer, Some(tap)) => tap.device_name().to_string(),
-            (CaptureSource::ThisComputer, None) => unreachable!("tap started above"),
-        };
-
         let delay_ns = proto::PLAYOUT_DELAY_MS * 1_000_000;
-        let mut capture = audio::AudioCapture::new(device, delay_ns, packet_tx);
-        match capture.start() {
-            Ok(()) => {
+        // The system capture lives on this thread, next to the stream
+        // reading it, and goes away after it (normal sound comes back then).
+        let started = match &source {
+            CaptureSource::ThisComputer => audio::SystemAudioTap::start().and_then(|tap| {
+                let capture = tap.open_capture(delay_ns, packet_tx)?;
+                Ok((capture, Some(tap)))
+            }),
+            CaptureSource::Device(name) => {
+                let mut capture = audio::AudioCapture::new(name.clone(), delay_ns, packet_tx);
+                capture.start().map(|()| (capture, None))
+            }
+        };
+        match started {
+            Ok((mut capture, tap)) => {
                 let _ = ready_tx.send(Ok(capture.stats()));
                 let _ = stop_rx.recv(); // returns when the session is dropped
                 capture.stop();
+                drop(tap);
             }
             Err(e) => {
                 let _ = ready_tx.send(Err(format!("{e:#}")));
             }
         }
-        drop(tap);
     });
 
     let stats = ready_rx
@@ -335,7 +361,7 @@ fn spawn_capture(
     Ok((stats, stop_tx))
 }
 
-fn device_name() -> String {
+pub(crate) fn device_name() -> String {
     let name = gethostname::gethostname().to_string_lossy().to_string();
     name.trim_end_matches(".local").to_string()
 }
@@ -343,7 +369,7 @@ fn device_name() -> String {
 /// This computer's IPv4 addresses on the local network, the address of the
 /// network it is actually using first. Read fresh each time: the address
 /// changes whenever the computer joins another network.
-fn lan_addresses() -> Vec<String> {
+pub(crate) fn lan_addresses() -> Vec<String> {
     let primary = primary_address();
     let mut addresses: Vec<String> = local_ip_address::list_afinet_netifas()
         .unwrap_or_default()
@@ -446,10 +472,12 @@ pub fn list_audio_devices() -> serde_json::Value {
 pub async fn start_host(
     code: Option<String>,
     input_device: Option<String>,
+    file_path: Option<String>,
     output_device: Option<String>,
     internet: bool,
 ) -> Result<String, String> {
     let guard = StartGuard::claim()?;
+    crate::controls::stop_audition_now();
 
     let custom_code = match code.as_deref().map(str::trim).filter(|c| !c.is_empty()) {
         Some(typed) => Some(
@@ -459,15 +487,23 @@ pub async fn start_host(
         None => None,
     };
 
-    let source = choose_capture_source(
-        input_device.as_deref(),
-        audio::native_system_capture_supported(),
-        &audio::list_system_sound_sources(),
-    )?;
+    // A WAV file, or this computer's own sound (never the microphone)
+    let file_path = file_path.map(|p| p.trim().to_string()).filter(|p| !p.is_empty());
+    let source = match &file_path {
+        Some(path) => {
+            audio::audio_file_info(std::path::Path::new(path)).map_err(|e| format!("{e:#}"))?;
+            None
+        }
+        None => Some(choose_capture_source(
+            input_device.as_deref(),
+            audio::native_system_capture_supported(),
+            &audio::list_system_sound_sources(),
+        )?),
+    };
 
     // Playing the capture device's own audio back into it would loop forever.
     let output_name = output_device.clone().or_else(audio::default_output_device_name);
-    if let CaptureSource::Device(device) = &source {
+    if let Some(CaptureSource::Device(device)) = &source {
         if output_name.as_deref() == Some(device.as_str()) {
             return Err(format!(
                 "'{device}' is selected as both the sound to share and the output. \
@@ -490,10 +526,36 @@ pub async fn start_host(
 
     // Open the output by name rather than as "the default": the default is
     // about to be pointed at the capture device.
-    let (monitor, stop_player) = spawn_player(output_name.clone())?;
+    // Where the system's own speakers keep playing the original (Windows'
+    // built-in capture), playing it here as well would be heard twice.
+    let original_stays_audible =
+        source == Some(CaptureSource::ThisComputer) && audio::builtin_capture_keeps_original_audible();
+    let monitor = audio::PlayerHandle::new();
+    let stop_player = if original_stays_audible {
+        std_mpsc::channel().0
+    } else {
+        spawn_player(output_name.clone(), monitor.clone())?
+    };
     let (packet_tx, packet_rx) = tokio::sync::mpsc::unbounded_channel();
-    let (capture, stop_capture) = spawn_capture(source.clone(), packet_tx)?;
-    let pipeline = HostPipeline::start(server.clone(), packet_rx, Some(monitor));
+    let (file, capture, stop_capture) = match (&source, &file_path) {
+        (Some(source), _) => {
+            let (stats, stop) = spawn_capture(source.clone(), packet_tx)?;
+            (None, Some(stats), Some(stop))
+        }
+        (None, Some(path)) => {
+            let delay_ns = proto::PLAYOUT_DELAY_MS * 1_000_000;
+            let player = FilePlayer::start(std::path::Path::new(path), packet_tx, delay_ns, true)
+                .map_err(|e| format!("{e:#}"))?;
+            (Some(player), None, None)
+        }
+        (None, None) => unreachable!("either a file or a capture source"),
+    };
+    let pipeline = HostPipeline::start(
+        server.clone(),
+        packet_rx,
+        (!original_stays_audible).then(|| monitor.buffer()),
+    );
+    let mixer = SpeakerMixer::start(server.clone());
 
     // Make the session findable by its code on the local network.
     let advertised = {
@@ -536,19 +598,37 @@ pub async fn start_host(
         discovery_error,
         // Pointing the sound output at the capture device is only needed
         // (and only possible) for a loopback device.
+        source_kind: match &source {
+            Some(CaptureSource::ThisComputer) => SourceKind::System,
+            Some(CaptureSource::Device(_)) => SourceKind::Device,
+            None => SourceKind::File,
+        },
+        input_device: match (&source, &file) {
+            (Some(source), _) => source.label(),
+            (None, Some(file)) => file.transport().file_name,
+            (None, None) => String::new(),
+        },
+        file,
+        mixer,
+        monitor,
         can_route_system_sound: audio::can_set_system_output_device()
-            && matches!(&source, CaptureSource::Device(d) if audio::list_output_devices().contains(d)),
-        builtin_capture: source == CaptureSource::ThisComputer,
+            && matches!(&source, Some(CaptureSource::Device(d)) if audio::list_output_devices().contains(d)),
+        builtin_capture: source == Some(CaptureSource::ThisComputer),
         restore_output: None,
-        input_device: source.label(),
-        output_device: output_name.unwrap_or_else(|| "System default".into()),
+        output_device: if original_stays_audible {
+            "This PC's own speakers (live)".into()
+        } else {
+            output_name.unwrap_or_else(|| "System default".into())
+        },
+        original_stays_audible,
         capture,
         started_ns: proto::now_ns(),
         relay,
         relay_task,
-        _pipeline: pipeline,
+        pipeline,
+        gain_db: 0.0,
         _stop_capture: stop_capture,
-        _stop_player: stop_player,
+        stop_player,
     }));
 
     Ok(code)
@@ -612,13 +692,15 @@ async fn open_relay(
 pub async fn join_session(input: String, output_device: Option<String>) -> Result<String, String> {
     let target = discovery::parse_join_input(&input)?;
     let guard = StartGuard::claim()?;
+    crate::controls::stop_audition_now();
 
     let client = Arc::new(StreamClient::new(device_name()));
     let joined = reach_host(&client, &target).await?;
 
     let output_name = output_device.clone().or_else(audio::default_output_device_name);
-    let (ring, stop_player) = spawn_player(output_device)?;
-    let pipeline = ClientPipeline::start(joined.connection, ring, LocalClock::system());
+    let player = audio::PlayerHandle::new();
+    let stop_player = spawn_player(output_device, player.clone())?;
+    let pipeline = ClientPipeline::start(joined.connection, player, LocalClock::system());
 
     tracing::info!("Joined session {} via {}", target.code(), joined.route);
     let summary = format!("Joined {} ({})", joined.host_name, joined.route);
@@ -628,7 +710,9 @@ pub async fn join_session(input: String, output_device: Option<String>) -> Resul
         route: joined.route,
         output_device: output_name.unwrap_or_else(|| "System default".into()),
         pipeline,
-        _stop_player: stop_player,
+        local_volume: 1.0,
+        local_muted: false,
+        stop_player,
     }));
 
     Ok(summary)
@@ -966,13 +1050,13 @@ pub fn set_sync_trim(trim_ms: i64) -> Result<i64, String> {
     }
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct Speaker {
     pub name: String,
     pub address: String,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct HostStatus {
     pub code: String,
     pub speakers: Vec<Speaker>,
@@ -989,6 +1073,8 @@ pub struct HostStatus {
     pub can_route_system_sound: bool,
     /// The operating system captures the sound itself: nothing to route
     pub builtin_capture: bool,
+    /// This computer plays the original live, ahead of the others
+    pub original_stays_audible: bool,
     /// The output that will be put back when hosting stops, if the app switched it
     pub restore_output: Option<String>,
     /// Capture level, 0.0 to 1.0
@@ -996,20 +1082,34 @@ pub struct HostStatus {
     /// How long the capture device has delivered nothing but silence
     pub silent_ms: u64,
     relay: RelayState,
+    /// What is being shared: "system", "device" or "file"
+    pub source_kind: SourceKind,
+    /// Playback of the file being shared, if that is the source
+    pub transport: Option<Transport>,
+    /// Master gain in dB
+    pub gain_db: f32,
+    /// Delay of the host's own speakers, set by auto-align
+    pub monitor_delay_ms: f32,
+    /// Levels of what is being sent, after the master gain
+    pub audio: HostAudioStats,
+    pub uptime_secs: u64,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct ClientStatus {
     pub code: String,
     pub host_name: String,
     pub route: String,
     pub output_device: String,
+    /// This computer's own volume (0.0 to 1.0) and mute
+    pub local_volume: f32,
+    pub local_muted: bool,
     #[serde(flatten)]
     pub sync: ClientSnapshot,
 }
 
 /// Everything the UI needs to draw the current state
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct AppStatus {
     /// "idle", "starting", "host" or "client"
     pub mode: &'static str,
@@ -1024,7 +1124,14 @@ pub fn get_status() -> AppStatus {
         Session::Starting => AppStatus { mode: "starting", host: None, client: None },
         Session::Host(host) => {
             let now = proto::now_ns();
-            let last_sound = host.capture.last_signal_ns().unwrap_or(host.started_ns);
+            let (level, silent_ms) = match &host.capture {
+                Some(capture) => {
+                    let last_sound = capture.last_signal_ns().unwrap_or(host.started_ns);
+                    (capture.level(), now.saturating_sub(last_sound) / 1_000_000)
+                }
+                // A file plays what it holds; silence in it is not a fault.
+                None => (host.pipeline.stats().peak_left.max(host.pipeline.stats().peak_right), 0),
+            };
             AppStatus {
                 mode: "host",
                 host: Some(HostStatus {
@@ -1043,10 +1150,17 @@ pub fn get_status() -> AppStatus {
                     system_output: audio::default_output_device_name(),
                     can_route_system_sound: host.can_route_system_sound,
                     builtin_capture: host.builtin_capture,
+                    original_stays_audible: host.original_stays_audible,
                     restore_output: host.restore_output.clone(),
-                    level: host.capture.level(),
-                    silent_ms: now.saturating_sub(last_sound) / 1_000_000,
+                    level,
+                    silent_ms,
                     relay: host.relay.lock().unwrap().clone(),
+                    source_kind: host.source_kind,
+                    transport: host.file.as_ref().map(|f| f.transport()),
+                    gain_db: host.gain_db,
+                    monitor_delay_ms: host.pipeline.monitor_delay_ms(),
+                    audio: host.pipeline.stats(),
+                    uptime_secs: now.saturating_sub(host.started_ns) / 1_000_000_000,
                 }),
                 client: None,
             }
@@ -1059,6 +1173,8 @@ pub fn get_status() -> AppStatus {
                 host_name: client.host_name.clone(),
                 route: client.route.clone(),
                 output_device: client.output_device.clone(),
+                local_volume: client.local_volume,
+                local_muted: client.local_muted,
                 sync: client.pipeline.snapshot(),
             }),
         },
@@ -1361,7 +1477,7 @@ mod tests {
             return;
         };
 
-        let code = start_host(None, Some(input.clone()), None, false)
+        let code = start_host(None, Some(input.clone()), None, None, false)
             .await
             .expect("hosting starts");
         assert_eq!(discovery::normalize_code(&code).as_deref(), Some(code.as_str()));
@@ -1375,7 +1491,7 @@ mod tests {
         assert!(host.speakers.is_empty());
 
         // A second session cannot be started on top of the first.
-        let again = start_host(None, Some(input.clone()), None, false).await;
+        let again = start_host(None, Some(input.clone()), None, None, false).await;
         assert!(again.unwrap_err().contains("already hosting"));
 
         // "The other computer": find the session by its code and join it.
@@ -1481,7 +1597,7 @@ mod tests {
         // Not hosting: nothing to route.
         assert!(route_system_sound().is_err());
 
-        start_host(None, Some(loopback.clone()), None, false).await.expect("hosting starts");
+        start_host(None, Some(loopback.clone()), None, None, false).await.expect("hosting starts");
         let host = get_status().host.unwrap();
         assert!(host.can_route_system_sound);
         assert_eq!(host.system_output.as_deref(), Some(original.as_str()));
@@ -1512,7 +1628,7 @@ mod tests {
         assert_eq!(audio::default_output_device_name().as_deref(), Some(original.as_str()));
 
         // So does the app closing while shared.
-        start_host(None, Some(loopback.clone()), None, false).await.expect("hosting starts again");
+        start_host(None, Some(loopback.clone()), None, None, false).await.expect("hosting starts again");
         route_system_sound().expect("switches the output");
         shutdown();
         assert_eq!(get_status().mode, "idle");
@@ -1535,7 +1651,7 @@ mod tests {
             return;
         };
 
-        let code = start_host(None, Some(input), None, true).await.expect("hosting starts");
+        let code = start_host(None, Some(input), None, None, true).await.expect("hosting starts");
         let relay = get_status().host.unwrap().relay;
         assert!(matches!(relay, RelayState::Active), "relay not active: {relay:?}");
 
