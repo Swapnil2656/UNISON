@@ -3979,7 +3979,7 @@ dependencies = [
 
 [[package]]
 name = "syncspeaker-audio"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "coreaudio-sys",
@@ -3999,7 +3999,7 @@ dependencies = [
 
 [[package]]
 name = "syncspeaker-desktop"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "bore-cli",
@@ -4026,7 +4026,7 @@ dependencies = [
 
 [[package]]
 name = "syncspeaker-discovery"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "if-addrs",
@@ -4039,7 +4039,7 @@ dependencies = [
 
 [[package]]
 name = "syncspeaker-engine"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "serde",
  "syncspeaker-audio",
@@ -4052,7 +4052,7 @@ dependencies = [
 
 [[package]]
 name = "syncspeaker-network"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "syncspeaker-protocol",
@@ -4064,7 +4064,7 @@ dependencies = [
 
 [[package]]
 name = "syncspeaker-protocol"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "byteorder",
  "bytes",
@@ -4076,7 +4076,7 @@ dependencies = [
 
 [[package]]
 name = "syncspeaker-sync"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "serde",
  "thiserror 2.0.21",
