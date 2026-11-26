@@ -70,6 +70,11 @@ pub fn set_output_device(device_name: String) -> Result<(), String> {
                     "'{device_name}' is the sound being shared; playing into it would feed back. Choose your speakers."
                 ));
             }
+            if host.original_stays_audible {
+                return Err("This PC plays the shared sound through its own speakers directly. \
+                            Install VB-CABLE to choose where the host plays."
+                    .into());
+            }
             (host.monitor.clone(), &mut host.stop_player, &mut host.output_device)
         }
         Session::Client(client) => (

@@ -72,6 +72,8 @@ export interface HostStatus {
   system_output: string | null;
   can_route_system_sound: boolean;
   builtin_capture: boolean;
+  /** This computer's speakers play the original live, ahead of the others (Windows) */
+  original_stays_audible: boolean;
   restore_output: string | null;
   level: number;
   silent_ms: number;

@@ -292,9 +292,11 @@ export const HostCommandCenter: React.FC = () => {
             ) : (
               <div className="flex flex-wrap items-center justify-between gap-3 font-body text-sm">
                 <span>
-                  {host.builtin_capture
-                    ? "Everything this computer plays is shared. Its own sound is muted while hosting; you hear the in-sync copy."
-                    : `Sharing ${host.input_device}. You hear it here through ${host.output_device}, in step with the others.`}
+                  {host.original_stays_audible
+                    ? "Everything this PC plays is shared. Its own speakers keep playing it live, about half a second ahead of the others. Turn them down if they are in the same room, or install VB-CABLE for exact sync."
+                    : host.builtin_capture
+                      ? "Everything this computer plays is shared. Its own sound is muted while hosting; you hear the in-sync copy."
+                      : `Sharing ${host.input_device}. You hear it here through ${host.output_device}, in step with the others.`}
                 </span>
                 {routed && (
                   <button

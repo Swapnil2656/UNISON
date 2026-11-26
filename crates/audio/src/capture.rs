@@ -5,7 +5,7 @@
 //! stereo f32) whatever the device delivers, and cuts it into timestamped
 //! 20 ms packets.
 
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
@@ -68,6 +68,8 @@ pub struct Packetizer {
     playout_delay_ns: u64,
     packet_tx: UnboundedSender<AudioPacket>,
     stats: Arc<CaptureStats>,
+    /// While closed, everything delivered is thrown away
+    gate: Option<Arc<AtomicBool>>,
 }
 
 impl Packetizer {
@@ -89,7 +91,16 @@ impl Packetizer {
             playout_delay_ns,
             packet_tx,
             stats,
+            gate: None,
         }
+    }
+
+    /// Throw everything away until `gate` is opened (set to true). Used
+    /// while a recording stream is still being pointed at the system's
+    /// sound, so whatever it picked up before that is never sent.
+    pub fn with_gate(mut self, gate: Arc<AtomicBool>) -> Self {
+        self.gate = Some(gate);
+        self
     }
 
     /// Feed interleaved samples as delivered by the device at time `now`.
@@ -98,6 +109,9 @@ impl Packetizer {
         T: Copy,
         f32: cpal::FromSample<T>,
     {
+        if self.gate.as_ref().is_some_and(|g| !g.load(Ordering::Acquire)) {
+            return;
+        }
         let to_f32 = |s: T| <f32 as cpal::FromSample<T>>::from_sample_(s);
         for frame in data.chunks_exact(self.in_channels) {
             // Mono is sent to both speakers; extra channels beyond the first two are ignored.
@@ -210,15 +224,24 @@ pub fn list_system_sound_sources() -> Vec<String> {
         .collect()
 }
 
+/// What a capture records
+#[derive(Debug, Clone)]
+enum CaptureSource {
+    /// An input device, by name. Always named: falling back to "the default
+    /// input" would mean the microphone.
+    Input(String),
+    /// What an output device plays (Windows loopback); `None` = the default
+    Loopback(Option<String>),
+}
+
 /// Audio capture from the system's native audio API
 pub struct AudioCapture {
     stream: Option<cpal::Stream>,
     packet_tx: UnboundedSender<AudioPacket>,
-    /// The input device to capture. Always named: falling back to "the
-    /// default input" would mean the microphone.
-    device_name: String,
+    source: CaptureSource,
     playout_delay_ns: u64,
     stats: Arc<CaptureStats>,
+    gate: Option<Arc<AtomicBool>>,
 }
 
 impl AudioCapture {
@@ -233,10 +256,25 @@ impl AudioCapture {
         Self {
             stream: None,
             packet_tx,
-            device_name,
+            source: CaptureSource::Input(device_name),
             playout_delay_ns,
             stats: Arc::new(CaptureStats::default()),
+            gate: None,
         }
+    }
+
+    /// Record what an output device plays (`None` = the default output).
+    /// Supported by the Windows audio system (WASAPI loopback).
+    pub fn loopback(output_device: Option<String>, playout_delay_ns: u64, packet_tx: UnboundedSender<AudioPacket>) -> Self {
+        let mut capture = Self::new(String::new(), playout_delay_ns, packet_tx);
+        capture.source = CaptureSource::Loopback(output_device);
+        capture
+    }
+
+    /// Discard everything until `gate` is opened; see `Packetizer::with_gate`
+    pub fn with_gate(mut self, gate: Arc<AtomicBool>) -> Self {
+        self.gate = Some(gate);
+        self
     }
 
     /// Live capture measurements (level meter, packet count)
@@ -248,19 +286,29 @@ impl AudioCapture {
     pub fn start(&mut self) -> Result<()> {
         let host = cpal::default_host();
 
-        let name = &self.device_name;
-        let device = host
-            .input_devices()
-            .context("Failed to list audio input devices")?
-            .find(|d| d.name().map(|n| n == *name).unwrap_or(false))
-            .with_context(|| format!("Input device '{}' not found", name))?;
+        let device = match &self.source {
+            CaptureSource::Input(name) => host
+                .input_devices()
+                .context("Failed to list audio input devices")?
+                .find(|d| d.name().map(|n| n == *name).unwrap_or(false))
+                .with_context(|| format!("Input device '{}' not found", name))?,
+            CaptureSource::Loopback(Some(name)) => host
+                .output_devices()
+                .context("Failed to list audio output devices")?
+                .find(|d| d.name().map(|n| n == *name).unwrap_or(false))
+                .with_context(|| format!("Output device '{}' not found", name))?,
+            CaptureSource::Loopback(None) => host.default_output_device().context("No audio output device found")?,
+        };
         let device_label = device.name().unwrap_or_default();
 
         // Use whatever format the device runs at and convert, rather than
-        // demanding 48 kHz stereo (which many devices cannot provide).
-        let supported = device
-            .default_input_config()
-            .with_context(|| format!("Could not read the format of '{}'", device_label))?;
+        // demanding 48 kHz stereo (which many devices cannot provide). A
+        // loopback records in the output's own format.
+        let supported = match &self.source {
+            CaptureSource::Input(_) => device.default_input_config(),
+            CaptureSource::Loopback(_) => device.default_output_config(),
+        }
+        .with_context(|| format!("Could not read the format of '{}'", device_label))?;
         let config: cpal::StreamConfig = supported.clone().into();
 
         info!(
@@ -271,13 +319,16 @@ impl AudioCapture {
             supported.sample_format()
         );
 
-        let packetizer = Packetizer::new(
+        let mut packetizer = Packetizer::new(
             config.sample_rate.0,
             config.channels,
             self.playout_delay_ns,
             self.packet_tx.clone(),
             self.stats.clone(),
         );
+        if let Some(gate) = &self.gate {
+            packetizer = packetizer.with_gate(gate.clone());
+        }
 
         let stream = match supported.sample_format() {
             cpal::SampleFormat::F32 => build_stream::<f32>(&device, &config, packetizer),
@@ -450,6 +501,27 @@ mod tests {
         ] {
             assert!(is_system_sound_source(source), "{source} carries the computer's sound");
         }
+    }
+
+    #[test]
+    fn nothing_is_sent_until_the_gate_opens() {
+        let (tx, mut rx) = unbounded_channel();
+        let gate = Arc::new(AtomicBool::new(false));
+        let stats = Arc::new(CaptureStats::default());
+        let mut p = Packetizer::new(48_000, 2, DELAY, tx, stats).with_gate(gate.clone());
+
+        // Sound picked up before the recording was pointed at the system
+        p.push(&vec![0.9f32; SAMPLES_PER_CHUNK * 3], START);
+        assert!(drain(&mut rx).is_empty());
+
+        gate.store(true, Ordering::Release);
+        p.push(&vec![0.2f32; SAMPLES_PER_CHUNK], START + CHUNK_DURATION_NS);
+        let packets = drain(&mut rx);
+        assert_eq!(packets.len(), 1);
+        assert!(packets[0].samples.iter().all(|s| *s == 0.2), "nothing from before the gate opened");
+        // Its timestamp follows the moment it was captured, not the discarded audio.
+        let due = packets[0].timestamp as i64 - (START + DELAY) as i64;
+        assert!(due.abs() < 2_000_000, "{due}");
     }
 
     #[test]

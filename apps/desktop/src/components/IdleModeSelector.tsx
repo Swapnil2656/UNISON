@@ -104,9 +104,11 @@ export const IdleModeSelector: React.FC = () => {
                     ))}
                   </select>
                   <p className="font-body text-xs text-moss leading-snug">
-                    {sources.find((x) => x.id === s.soundSource)?.builtin
-                      ? "Everything this computer plays is shared. While hosting, its own sound is muted and you hear the copy that is in step with the other speakers."
-                      : "Shares what this computer plays through that device. Point the system's sound output at it after you start."}
+                    {!sources.find((x) => x.id === s.soundSource)?.builtin
+                      ? "Shares what this computer plays through that device. Point the system's sound output at it after you start."
+                      : s.appInfo?.platform === "windows"
+                        ? "Everything this PC plays is shared, nothing to install. Its own speakers keep playing it live, half a second ahead of the others; install VB-CABLE for exact sync."
+                        : "Everything this computer plays is shared. While hosting, its own sound is muted and you hear the copy that is in step with the other speakers."}
                   </p>
                 </div>
               ) : (

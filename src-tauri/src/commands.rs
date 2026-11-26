@@ -123,6 +123,9 @@ pub(crate) struct HostSession {
     can_route_system_sound: bool,
     /// Capturing with the operating system's own capture (no loopback device)
     builtin_capture: bool,
+    /// This computer's speakers play the original live, ahead of the others
+    /// (Windows' built-in capture); SyncSpeaker does not play here
+    pub(crate) original_stays_audible: bool,
     /// The system sound output to put back when hosting stops, if this
     /// session changed it
     restore_output: Option<String>,
@@ -262,7 +265,7 @@ enum CaptureSource {
 impl CaptureSource {
     fn label(&self) -> String {
         match self {
-            Self::ThisComputer => "Everything this computer plays".into(),
+            Self::ThisComputer => audio::builtin_capture_label().into(),
             Self::Device(name) => name.clone(),
         }
     }
@@ -274,8 +277,8 @@ fn no_source_help() -> String {
         "install the free VB-CABLE driver, choose “CABLE Input” as the sound output in Windows settings, \
          and pick “CABLE Output” as the sound to share"
     } else if cfg!(target_os = "linux") {
-        "create a virtual output with `pactl load-module module-null-sink sink_name=syncspeaker`, make it the \
-         default output, and share its monitor"
+        "run PulseAudio or PipeWire with its pactl tool (packages pulseaudio-utils or pipewire-pulse); \
+         SyncSpeaker then sets everything up by itself"
     } else {
         "update to macOS 14.2 or later, or install the free BlackHole driver and pick it as the sound to share"
     };
@@ -325,37 +328,30 @@ fn spawn_capture(
     let (stop_tx, stop_rx) = std_mpsc::channel::<()>();
 
     std::thread::spawn(move || {
-        // The tap lives on this thread, next to the stream reading it, and
-        // goes away after it (normal sound comes back when it does).
-        let tap = match &source {
-            CaptureSource::ThisComputer => match audio::SystemAudioTap::start() {
-                Ok(tap) => Some(tap),
-                Err(e) => {
-                    let _ = ready_tx.send(Err(format!("{e:#}")));
-                    return;
-                }
-            },
-            CaptureSource::Device(_) => None,
-        };
-        let device = match (&source, &tap) {
-            (CaptureSource::Device(name), _) => name.clone(),
-            (CaptureSource::ThisComputer, Some(tap)) => tap.device_name().to_string(),
-            (CaptureSource::ThisComputer, None) => unreachable!("tap started above"),
-        };
-
         let delay_ns = proto::PLAYOUT_DELAY_MS * 1_000_000;
-        let mut capture = audio::AudioCapture::new(device, delay_ns, packet_tx);
-        match capture.start() {
-            Ok(()) => {
+        // The system capture lives on this thread, next to the stream
+        // reading it, and goes away after it (normal sound comes back then).
+        let started = match &source {
+            CaptureSource::ThisComputer => audio::SystemAudioTap::start().and_then(|tap| {
+                let capture = tap.open_capture(delay_ns, packet_tx)?;
+                Ok((capture, Some(tap)))
+            }),
+            CaptureSource::Device(name) => {
+                let mut capture = audio::AudioCapture::new(name.clone(), delay_ns, packet_tx);
+                capture.start().map(|()| (capture, None))
+            }
+        };
+        match started {
+            Ok((mut capture, tap)) => {
                 let _ = ready_tx.send(Ok(capture.stats()));
                 let _ = stop_rx.recv(); // returns when the session is dropped
                 capture.stop();
+                drop(tap);
             }
             Err(e) => {
                 let _ = ready_tx.send(Err(format!("{e:#}")));
             }
         }
-        drop(tap);
     });
 
     let stats = ready_rx
@@ -530,8 +526,16 @@ pub async fn start_host(
 
     // Open the output by name rather than as "the default": the default is
     // about to be pointed at the capture device.
+    // Where the system's own speakers keep playing the original (Windows'
+    // built-in capture), playing it here as well would be heard twice.
+    let original_stays_audible =
+        source == Some(CaptureSource::ThisComputer) && audio::builtin_capture_keeps_original_audible();
     let monitor = audio::PlayerHandle::new();
-    let stop_player = spawn_player(output_name.clone(), monitor.clone())?;
+    let stop_player = if original_stays_audible {
+        std_mpsc::channel().0
+    } else {
+        spawn_player(output_name.clone(), monitor.clone())?
+    };
     let (packet_tx, packet_rx) = tokio::sync::mpsc::unbounded_channel();
     let (file, capture, stop_capture) = match (&source, &file_path) {
         (Some(source), _) => {
@@ -546,7 +550,11 @@ pub async fn start_host(
         }
         (None, None) => unreachable!("either a file or a capture source"),
     };
-    let pipeline = HostPipeline::start(server.clone(), packet_rx, Some(monitor.buffer()));
+    let pipeline = HostPipeline::start(
+        server.clone(),
+        packet_rx,
+        (!original_stays_audible).then(|| monitor.buffer()),
+    );
     let mixer = SpeakerMixer::start(server.clone());
 
     // Make the session findable by its code on the local network.
@@ -607,7 +615,12 @@ pub async fn start_host(
             && matches!(&source, Some(CaptureSource::Device(d)) if audio::list_output_devices().contains(d)),
         builtin_capture: source == Some(CaptureSource::ThisComputer),
         restore_output: None,
-        output_device: output_name.unwrap_or_else(|| "System default".into()),
+        output_device: if original_stays_audible {
+            "This PC's own speakers (live)".into()
+        } else {
+            output_name.unwrap_or_else(|| "System default".into())
+        },
+        original_stays_audible,
         capture,
         started_ns: proto::now_ns(),
         relay,
@@ -1060,6 +1073,8 @@ pub struct HostStatus {
     pub can_route_system_sound: bool,
     /// The operating system captures the sound itself: nothing to route
     pub builtin_capture: bool,
+    /// This computer plays the original live, ahead of the others
+    pub original_stays_audible: bool,
     /// The output that will be put back when hosting stops, if the app switched it
     pub restore_output: Option<String>,
     /// Capture level, 0.0 to 1.0
@@ -1135,6 +1150,7 @@ pub fn get_status() -> AppStatus {
                     system_output: audio::default_output_device_name(),
                     can_route_system_sound: host.can_route_system_sound,
                     builtin_capture: host.builtin_capture,
+                    original_stays_audible: host.original_stays_audible,
                     restore_output: host.restore_output.clone(),
                     level,
                     silent_ms,

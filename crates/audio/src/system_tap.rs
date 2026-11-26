@@ -1,24 +1,31 @@
 //! Capturing everything this computer plays: no microphone, no extra driver
 //!
-//! On macOS 14.2 and later a Core Audio *process tap* hands an app the mix
-//! of what other apps are playing. SyncSpeaker taps every process except
-//! itself, and asks for the tapped sound to be muted while it is being read:
-//! the speakers then play only SyncSpeaker's delayed copy, in step with the
-//! other computers, and its own playback never feeds back into the capture.
-//! The tap belongs to the process, so if the app quits or crashes macOS
-//! removes it and the computer's sound returns to normal by itself.
+//! Each system has its own way, behind one interface:
 //!
-//! The tap is wrapped in a private aggregate device that only this process
-//! can see, and that device is opened like any other input by
-//! [`AudioCapture`](crate::AudioCapture).
-//!
-//! The first time, macOS asks whether the app may record system audio
-//! (Privacy & Security › Screen & System Audio Recording). Until that is
-//! allowed the tap delivers silence.
+//! - **macOS 14.2+**: a Core Audio process tap of every app except
+//!   SyncSpeaker, muted while it is read, so the speakers play only
+//!   SyncSpeaker's in-sync copy. The tap belongs to the process, so if the
+//!   app quits or crashes macOS removes it and normal sound returns. The
+//!   first time, macOS asks to allow recording system audio.
+//! - **Linux** (PulseAudio or PipeWire): every other app's sound is moved
+//!   into a private virtual output whose monitor is recorded; SyncSpeaker
+//!   itself keeps playing to the real speakers (see `pulse`).
+//! - **Windows**: WASAPI loopback records what the default output plays.
+//!   Windows offers no way to silence the original at the same time, so
+//!   that computer's own speakers keep playing it live, about half a
+//!   second ahead of the others. A virtual cable (VB-CABLE) gives exact
+//!   sync instead.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 use anyhow::Result;
+use syncspeaker_protocol::AudioPacket;
+use tokio::sync::mpsc::UnboundedSender;
 
-/// Name of the private input device that carries the tapped sound
+use crate::AudioCapture;
+
+/// Name of the private input device that carries the tapped sound (macOS)
 pub const SYSTEM_SOUND_DEVICE_NAME: &str = "SyncSpeaker System Audio";
 
 /// Whether this computer can capture its own sound without a loopback driver
@@ -26,18 +33,34 @@ pub fn native_system_capture_supported() -> bool {
     imp::supported()
 }
 
+/// Whether, with the built-in capture, this computer's speakers keep
+/// playing the original sound live (Windows). Then SyncSpeaker must not
+/// also play it here, or it would be heard twice.
+pub fn builtin_capture_keeps_original_audible() -> bool {
+    cfg!(target_os = "windows")
+}
+
+/// How the built-in capture is offered to the user
+pub fn builtin_capture_label() -> &'static str {
+    if cfg!(target_os = "windows") {
+        "Everything this PC plays (its own speakers stay live)"
+    } else {
+        "Everything this computer plays"
+    }
+}
+
 /// A running capture of everything this computer plays, except this app.
 ///
-/// Open [`SystemAudioTap::device_name`] with
-/// [`AudioCapture`](crate::AudioCapture) to read it. Dropping this stops the
-/// tap and gives the computer its normal sound back.
+/// Dropping it stops the capture and gives the computer its normal sound
+/// back. Drop the [`AudioCapture`] from [`open_capture`](Self::open_capture)
+/// first.
 pub struct SystemAudioTap {
     inner: imp::Tap,
 }
 
 impl SystemAudioTap {
-    /// Start tapping. This app must already have started playing (so that
-    /// macOS knows it and can leave it out of the tap).
+    /// Start. This app must already be playing (macOS needs to know it as a
+    /// sound source to leave it out).
     pub fn start() -> Result<Self> {
         Ok(Self { inner: imp::Tap::start(imp::Source::EverythingButThisApp)? })
     }
@@ -48,16 +71,34 @@ impl SystemAudioTap {
         Ok(Self { inner: imp::Tap::start(imp::Source::OnlyThisApp)? })
     }
 
-    /// Name of the input device to capture from
+    /// Start recording the captured sound into `packet_tx`
+    pub fn open_capture(&self, playout_delay_ns: u64, packet_tx: UnboundedSender<AudioPacket>) -> Result<AudioCapture> {
+        self.inner.open_capture(playout_delay_ns, packet_tx)
+    }
+
+    /// Name of the input device the capture reads (macOS)
     pub fn device_name(&self) -> &str {
         SYSTEM_SOUND_DEVICE_NAME
     }
 
-    /// Number of input streams the capture device has. Always 1 (the tap):
-    /// checked when it is created, so no microphone can be mixed in.
+    /// Number of input streams the capture device has (macOS). Always 1,
+    /// the tap: checked when it is created, so no microphone can be mixed in.
     pub fn input_streams(&self) -> usize {
         self.inner.input_streams()
     }
+}
+
+/// Start `capture` with everything it records discarded until `ready`
+/// succeeds, so audio from before the capture was pointed at the system's
+/// sound is never sent.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn start_gated(capture: AudioCapture, ready: impl FnOnce() -> Result<()>) -> Result<AudioCapture> {
+    let gate = Arc::new(AtomicBool::new(false));
+    let mut capture = capture.with_gate(gate.clone());
+    capture.start()?;
+    ready()?;
+    gate.store(true, Ordering::Release);
+    Ok(capture)
 }
 
 #[cfg(target_os = "macos")]
@@ -202,6 +243,16 @@ mod imp {
         pub fn input_streams(&self) -> usize {
             stream_count(self.aggregate_id, ca::kAudioObjectPropertyScopeInput)
         }
+
+        pub fn open_capture(
+            &self,
+            playout_delay_ns: u64,
+            packet_tx: tokio::sync::mpsc::UnboundedSender<syncspeaker_protocol::AudioPacket>,
+        ) -> Result<crate::AudioCapture> {
+            let mut capture = crate::AudioCapture::new(SYSTEM_SOUND_DEVICE_NAME.to_string(), playout_delay_ns, packet_tx);
+            capture.start()?;
+            Ok(capture)
+        }
     }
 
     impl Drop for Tap {
@@ -280,23 +331,111 @@ mod imp {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "linux")]
 mod imp {
-    use anyhow::{bail, Result};
+    use anyhow::Result;
+    use syncspeaker_protocol::AudioPacket;
+    use tokio::sync::mpsc::UnboundedSender;
 
-    pub fn supported() -> bool {
-        false
-    }
+    use crate::pulse::session::{available, Share};
+    use crate::AudioCapture;
 
     pub enum Source {
         EverythingButThisApp,
+    }
+
+    pub fn supported() -> bool {
+        available()
+    }
+
+    pub struct Tap {
+        share: Share,
+    }
+
+    impl Tap {
+        pub fn start(_source: Source) -> Result<Self> {
+            Ok(Self { share: Share::start()? })
+        }
+
+        pub fn open_capture(&self, playout_delay_ns: u64, packet_tx: UnboundedSender<AudioPacket>) -> Result<AudioCapture> {
+            // The sound server's own recording device; it is pointed at the
+            // virtual output's monitor as soon as it appears.
+            let inputs = crate::list_input_devices();
+            let device = ["pulse", "pipewire", "default"]
+                .into_iter()
+                .find(|d| inputs.iter().any(|i| i == d))
+                .unwrap_or("default");
+            let capture = AudioCapture::new(device.to_string(), playout_delay_ns, packet_tx);
+            super::start_gated(capture, || self.share.attach_recording())
+        }
+
+        pub fn input_streams(&self) -> usize {
+            1
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+mod imp {
+    use anyhow::Result;
+    use syncspeaker_protocol::AudioPacket;
+    use tokio::sync::mpsc::UnboundedSender;
+
+    use crate::AudioCapture;
+
+    pub enum Source {
+        EverythingButThisApp,
+    }
+
+    pub fn supported() -> bool {
+        true
+    }
+
+    /// Nothing to set up: WASAPI records the default output directly.
+    pub struct Tap;
+
+    impl Tap {
+        pub fn start(_source: Source) -> Result<Self> {
+            Ok(Self)
+        }
+
+        pub fn open_capture(&self, playout_delay_ns: u64, packet_tx: UnboundedSender<AudioPacket>) -> Result<AudioCapture> {
+            let mut capture = AudioCapture::loopback(None, playout_delay_ns, packet_tx);
+            capture.start()?;
+            Ok(capture)
+        }
+
+        pub fn input_streams(&self) -> usize {
+            1
+        }
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+mod imp {
+    use anyhow::{bail, Result};
+    use syncspeaker_protocol::AudioPacket;
+    use tokio::sync::mpsc::UnboundedSender;
+
+    use crate::AudioCapture;
+
+    pub enum Source {
+        EverythingButThisApp,
+    }
+
+    pub fn supported() -> bool {
+        false
     }
 
     pub struct Tap;
 
     impl Tap {
         pub fn start(_source: Source) -> Result<Self> {
-            bail!("Capturing this computer's sound without a loopback device is only supported on macOS for now")
+            bail!("Capturing this computer's sound is not supported on this system")
+        }
+
+        pub fn open_capture(&self, _: u64, _: UnboundedSender<AudioPacket>) -> Result<AudioCapture> {
+            bail!("Capturing this computer's sound is not supported on this system")
         }
 
         pub fn input_streams(&self) -> usize {
@@ -379,8 +518,7 @@ mod tests {
         );
 
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let mut capture = AudioCapture::new(tap.device_name().to_string(), 500_000_000, tx);
-        capture.start().expect("capture starts");
+        let capture = tap.open_capture(500_000_000, tx).expect("capture starts");
         let stats: std::sync::Arc<CaptureStats> = capture.stats();
 
         // A quiet tone from another process, which the tap should pick up.
@@ -424,5 +562,92 @@ mod tests {
             !list_input_devices().iter().any(|d| d == SYSTEM_SOUND_DEVICE_NAME),
             "the capture device is gone once the tap stops"
         );
+    }
+}
+
+/// Runs against a real PulseAudio or PipeWire server. CI starts one with a
+/// virtual "speaker" and runs these with `--ignored linux_`.
+#[cfg(all(test, target_os = "linux"))]
+mod linux_tests {
+    use super::*;
+    use crate::pulse::{parse_sink_index, parse_sink_inputs, SHARE_SINK};
+    use crate::{AudioConfig, AudioPlayer};
+    use std::process::Command;
+    use std::time::{Duration, Instant};
+
+    fn pactl(args: &[&str]) -> String {
+        let out = Command::new("pactl").args(args).env("LC_ALL", "C").output().expect("pactl runs");
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    }
+
+    /// A 3-second 440 Hz tone as a WAV file
+    fn tone_file() -> std::path::PathBuf {
+        let path = std::env::temp_dir().join(format!("syncspeaker-tone-{}.wav", std::process::id()));
+        let spec = hound::WavSpec { channels: 2, sample_rate: 48_000, bits_per_sample: 16, sample_format: hound::SampleFormat::Int };
+        let mut w = hound::WavWriter::create(&path, spec).unwrap();
+        for n in 0..48_000 * 3 {
+            let s = (0.3 * (n as f32 * 440.0 * std::f32::consts::TAU / 48_000.0).sin() * 32_767.0) as i16;
+            w.write_sample(s).unwrap();
+            w.write_sample(s).unwrap();
+        }
+        w.finalize().unwrap();
+        path
+    }
+
+    fn other_streams_on(sink: &str) -> usize {
+        let Some(index) = parse_sink_index(&pactl(&["list", "short", "sinks"]), sink) else { return 0 };
+        let me = std::process::id();
+        parse_sink_inputs(&pactl(&["list", "sink-inputs"]))
+            .into_iter()
+            .filter(|i| i.sink == index && i.process_id != Some(me))
+            .count()
+    }
+
+    #[test]
+    #[ignore = "needs a running PulseAudio or PipeWire server"]
+    fn linux_sound_is_moved_captured_and_given_back() {
+        assert!(native_system_capture_supported(), "no sound server answers pactl");
+        let speakers = crate::pulse::parse_default_sink(&pactl(&["info"])).expect("a default output");
+
+        // The app plays before it captures.
+        let mut player = AudioPlayer::new(AudioConfig::default());
+        player.start().expect("plays");
+
+        // Another program is already playing before hosting starts.
+        let tone = tone_file();
+        let mut early = Command::new("paplay").arg(&tone).spawn().expect("paplay runs");
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(other_streams_on(&speakers), 1, "the tone plays on the speakers");
+
+        let tap = SystemAudioTap::start().expect("sharing starts");
+        assert_eq!(other_streams_on(SHARE_SINK), 1, "the tone was moved into SyncSpeaker's output");
+        assert_eq!(other_streams_on(&speakers), 0, "the speakers no longer play it directly");
+
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let capture = tap.open_capture(500_000_000, tx).expect("capture starts");
+
+        // A program that starts while hosting is moved too.
+        let mut late = Command::new("paplay").arg(&tone).spawn().expect("paplay runs");
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while other_streams_on(SHARE_SINK) < 2 {
+            assert!(Instant::now() < deadline, "the new stream was not moved");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+
+        std::thread::sleep(Duration::from_millis(800));
+        let packets: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+        let peak = packets.iter().flat_map(|p| p.samples.iter()).fold(0.0f32, |m, s| m.max(s.abs()));
+        println!("captured {} packets, peak {peak:.3}", packets.len());
+        assert!(packets.len() > 20, "only {} packets", packets.len());
+        assert!(peak > 0.1, "the tone did not reach the capture (peak {peak})");
+
+        drop(capture);
+        drop(tap);
+        assert!(parse_sink_index(&pactl(&["list", "short", "sinks"]), SHARE_SINK).is_none(), "output removed");
+        assert_eq!(other_streams_on(&speakers), 2, "both programs play on the speakers again");
+
+        let _ = early.kill();
+        let _ = late.kill();
+        let _ = std::fs::remove_file(tone);
     }
 }

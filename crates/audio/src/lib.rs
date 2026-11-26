@@ -13,6 +13,7 @@ pub mod mixer;
 pub mod file_stream;
 pub mod system_output;
 pub mod system_tap;
+pub mod pulse;
 #[cfg(target_os = "macos")]
 mod macos_hal;
 
