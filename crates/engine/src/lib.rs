@@ -14,7 +14,9 @@
 //! No audio devices are touched here, so the whole path can be exercised in
 //! tests with synthetic packets.
 
+pub mod file_player;
 pub mod speakers;
+pub use file_player::{FilePlayer, Transport};
 pub use speakers::{effective_settings, SpeakerMixer, SpeakerSetup};
 
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
@@ -156,6 +158,19 @@ impl HostPipeline {
     /// the host should stay silent.
     pub fn start(
         server: Arc<StreamServer>,
+        packets: UnboundedReceiver<AudioPacket>,
+        monitor: Option<SharedSampleBuffer>,
+    ) -> Self {
+        Self::start_with(Some(server), packets, monitor)
+    }
+
+    /// Play `packets` on this computer only, on schedule (previewing a file)
+    pub fn start_local(packets: UnboundedReceiver<AudioPacket>, monitor: SharedSampleBuffer) -> Self {
+        Self::start_with(None, packets, Some(monitor))
+    }
+
+    fn start_with(
+        server: Option<Arc<StreamServer>>,
         mut packets: UnboundedReceiver<AudioPacket>,
         monitor: Option<SharedSampleBuffer>,
     ) -> Self {
@@ -179,10 +194,12 @@ impl HostPipeline {
                     }
                     record_levels(&stats, &packet.samples);
 
-                    if let Err(e) = server.broadcast_audio(&packet) {
-                        warn!("Could not send audio packet: {}", e);
+                    if let Some(server) = &server {
+                        if let Err(e) = server.broadcast_audio(&packet) {
+                            warn!("Could not send audio packet: {}", e);
+                        }
+                        stats.packets_sent.fetch_add(1, Ordering::Relaxed);
                     }
-                    stats.packets_sent.fetch_add(1, Ordering::Relaxed);
                     if has_monitor {
                         jitter.lock().unwrap().push(packet);
                     }
