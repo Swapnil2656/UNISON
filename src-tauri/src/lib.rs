@@ -4,6 +4,7 @@
 //! with the React frontend via commands and events.
 
 mod commands;
+mod controls;
 
 use tracing_subscriber::EnvFilter;
 
@@ -60,8 +61,37 @@ pub fn run() {
             commands::restore_system_sound,
             commands::set_sync_trim,
             commands::get_status,
+            controls::list_output_devices,
+            controls::set_output_device,
+            controls::get_local_addresses,
+            controls::play,
+            controls::pause,
+            controls::stop_playback,
+            controls::seek,
+            controls::set_loop,
+            controls::set_master_gain,
+            controls::list_clients,
+            controls::set_client_volume,
+            controls::set_client_mute,
+            controls::set_client_delay,
+            controls::set_client_channel_mode,
+            controls::set_client_phase_invert,
+            controls::set_client_balance,
+            controls::set_client_solo,
+            controls::kick_client,
+            controls::send_test_tone,
+            controls::reset_matrix,
+            controls::run_calibration,
+            controls::scan_lan,
+            controls::get_audio_file_info,
+            controls::audition_audio_file,
+            controls::stop_audition,
+            controls::get_audition,
+            controls::set_client_output_volume,
+            controls::set_client_output_mute,
         ])
-        .setup(|_app| {
+        .setup(|app| {
+            controls::start_events(app.handle().clone());
             // Quitting from the terminal (Ctrl-C) or being asked to terminate
             // must tidy up too, or a switched sound output would stay switched.
             #[cfg(unix)]

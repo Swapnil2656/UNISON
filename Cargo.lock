@@ -3989,6 +3989,7 @@ dependencies = [
  "objc2",
  "objc2-core-audio",
  "objc2-foundation",
+ "serde",
  "syncspeaker-protocol",
  "syncspeaker-sync",
  "thiserror 2.0.21",
@@ -4041,6 +4042,8 @@ dependencies = [
 name = "syncspeaker-engine"
 version = "0.2.0"
 dependencies = [
+ "anyhow",
+ "hound",
  "serde",
  "syncspeaker-audio",
  "syncspeaker-network",
@@ -4048,6 +4051,7 @@ dependencies = [
  "syncspeaker-sync",
  "tokio",
  "tracing",
+ "uuid",
 ]
 
 [[package]]
