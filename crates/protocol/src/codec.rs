@@ -135,6 +135,28 @@ fn encode_payload(msg: &Message) -> Result<Vec<u8>, ProtocolError> {
         Message::Volume(vol) => {
             buf.write_f32::<LittleEndian>(vol.volume)?;
         }
+        Message::SpeakerSettings(s) => {
+            buf.write_f32::<LittleEndian>(s.volume)?;
+            buf.write_u8(s.muted as u8)?;
+            buf.write_u8(s.channel_mode as u8)?;
+            buf.write_f32::<LittleEndian>(s.delay_ms)?;
+            buf.write_u8(s.phase_inverted as u8)?;
+            buf.write_f32::<LittleEndian>(s.balance)?;
+        }
+        Message::TestTone(tone) => {
+            buf.write_f32::<LittleEndian>(tone.frequency_hz)?;
+            buf.write_u32::<LittleEndian>(tone.duration_ms)?;
+        }
+        Message::SpeakerReport(r) => {
+            buf.write_u8(r.synced as u8)?;
+            buf.write_f32::<LittleEndian>(r.clock_offset_ms)?;
+            buf.write_f32::<LittleEndian>(r.rtt_ms)?;
+            buf.write_f32::<LittleEndian>(r.drift_ms_per_s)?;
+            buf.write_f32::<LittleEndian>(r.buffer_ms)?;
+            buf.write_f32::<LittleEndian>(r.output_latency_ms)?;
+            buf.write_u64::<LittleEndian>(r.packets_received)?;
+            buf.write_u64::<LittleEndian>(r.packets_dropped)?;
+        }
         Message::Heartbeat(hb) => {
             buf.write_u64::<LittleEndian>(hb.timestamp)?;
         }
@@ -250,6 +272,38 @@ fn decode_payload(msg_type: MessageType, payload: &[u8]) -> Result<Message, Prot
             let position = cursor.read_u64::<LittleEndian>()?;
             Ok(Message::Seek(SeekMessage { position }))
         }
+        MessageType::SpeakerSettings => {
+            let volume = cursor.read_f32::<LittleEndian>()?;
+            let muted = cursor.read_u8()? != 0;
+            let channel_mode = ChannelMode::from_u8(cursor.read_u8()?)
+                .ok_or_else(|| ProtocolError::InvalidPayload("invalid channel mode".into()))?;
+            let delay_ms = cursor.read_f32::<LittleEndian>()?;
+            let phase_inverted = cursor.read_u8()? != 0;
+            let balance = cursor.read_f32::<LittleEndian>()?;
+            Ok(Message::SpeakerSettings(SpeakerSettings {
+                volume,
+                muted,
+                channel_mode,
+                delay_ms,
+                phase_inverted,
+                balance,
+            }))
+        }
+        MessageType::TestTone => {
+            let frequency_hz = cursor.read_f32::<LittleEndian>()?;
+            let duration_ms = cursor.read_u32::<LittleEndian>()?;
+            Ok(Message::TestTone(TestTone { frequency_hz, duration_ms }))
+        }
+        MessageType::SpeakerReport => Ok(Message::SpeakerReport(SpeakerReport {
+            synced: cursor.read_u8()? != 0,
+            clock_offset_ms: cursor.read_f32::<LittleEndian>()?,
+            rtt_ms: cursor.read_f32::<LittleEndian>()?,
+            drift_ms_per_s: cursor.read_f32::<LittleEndian>()?,
+            buffer_ms: cursor.read_f32::<LittleEndian>()?,
+            output_latency_ms: cursor.read_f32::<LittleEndian>()?,
+            packets_received: cursor.read_u64::<LittleEndian>()?,
+            packets_dropped: cursor.read_u64::<LittleEndian>()?,
+        })),
         MessageType::Volume => {
             let volume = cursor.read_f32::<LittleEndian>()?;
             Ok(Message::Volume(VolumeMessage { volume }))
@@ -414,6 +468,60 @@ mod tests {
                 std::mem::discriminant(&msg),
                 std::mem::discriminant(&decoded)
             );
+        }
+    }
+
+    fn roundtrip(msg: Message) -> Message {
+        let encoded = encode(&msg).unwrap();
+        let (decoded, consumed) = decode(&encoded).unwrap();
+        assert_eq!(consumed, encoded.len());
+        decoded
+    }
+
+    #[test]
+    fn test_roundtrip_speaker_settings() {
+        let settings = SpeakerSettings {
+            volume: 0.8,
+            muted: true,
+            channel_mode: ChannelMode::Right,
+            delay_ms: -12.5,
+            phase_inverted: true,
+            balance: -0.25,
+        };
+        match roundtrip(Message::SpeakerSettings(settings)) {
+            Message::SpeakerSettings(s) => assert_eq!(s, settings),
+            other => panic!("Expected SpeakerSettings, got {:?}", other.msg_type()),
+        }
+    }
+
+    #[test]
+    fn test_invalid_channel_mode_is_rejected() {
+        let mut encoded = encode(&Message::SpeakerSettings(SpeakerSettings::default())).unwrap();
+        encoded[HEADER_SIZE + 5] = 9; // channel mode byte
+        assert!(matches!(decode(&encoded), Err(ProtocolError::InvalidPayload(_))));
+    }
+
+    #[test]
+    fn test_roundtrip_test_tone_and_report() {
+        let tone = TestTone { frequency_hz: 440.0, duration_ms: 1500 };
+        match roundtrip(Message::TestTone(tone)) {
+            Message::TestTone(t) => assert_eq!(t, tone),
+            other => panic!("Expected TestTone, got {:?}", other.msg_type()),
+        }
+
+        let report = SpeakerReport {
+            synced: true,
+            clock_offset_ms: -3.25,
+            rtt_ms: 2.5,
+            drift_ms_per_s: 0.01,
+            buffer_ms: 480.0,
+            output_latency_ms: 12.0,
+            packets_received: 123_456,
+            packets_dropped: 7,
+        };
+        match roundtrip(Message::SpeakerReport(report)) {
+            Message::SpeakerReport(r) => assert_eq!(r, report),
+            other => panic!("Expected SpeakerReport, got {:?}", other.msg_type()),
         }
     }
 

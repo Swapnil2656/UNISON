@@ -28,7 +28,9 @@ pub struct ReleaseOutcome {
 /// Hand every packet that is due at `now_ns` (local clock) to the player.
 ///
 /// `host_to_local` converts a packet's host timestamp to local time: the
-/// identity on the host, the clock-sync mapping on a client.
+/// identity on the host, the clock-sync mapping on a client. `shape` may
+/// change each packet's samples just before they are queued for playback
+/// (per-speaker volume, channels and so on), so changes are heard at once.
 pub fn release_due(
     jitter: &mut JitterBuffer,
     ring: &mut VecDeque<f32>,
@@ -36,6 +38,7 @@ pub fn release_due(
     sample_rate: u32,
     channels: u16,
     host_to_local: impl Fn(u64) -> u64,
+    mut shape: impl FnMut(&mut [f32]),
 ) -> ReleaseOutcome {
     let samples_per_ms = sample_rate as usize * channels as usize / 1000;
     let mut outcome = ReleaseOutcome::default();
@@ -45,7 +48,7 @@ pub fn release_due(
         if now_ns < due {
             break;
         }
-        let Some(packet) = jitter.pop() else { break };
+        let Some(mut packet) = jitter.pop() else { break };
 
         let late_ns = now_ns - due;
         if late_ns > MAX_LATE_NS {
@@ -66,6 +69,7 @@ pub fn release_due(
             ring.extend(std::iter::repeat(0.0).take(lead_samples));
         }
 
+        shape(&mut packet.samples);
         ring.extend(packet.samples.iter());
         outcome.released += 1;
     }
@@ -107,7 +111,7 @@ mod tests {
     }
 
     fn release(jb: &mut JitterBuffer, ring: &mut VecDeque<f32>, now: u64) -> ReleaseOutcome {
-        release_due(jb, ring, now, 48_000, 2, |ts| ts)
+        release_due(jb, ring, now, 48_000, 2, |ts| ts, |_| {})
     }
 
     #[test]
@@ -181,10 +185,18 @@ mod tests {
         let mut jb = buffer_with(0..1);
         let mut ring = VecDeque::new();
 
-        let early = release_due(&mut jb, &mut ring, T0 - 251 * MS, 48_000, 2, to_local);
+        let early = release_due(&mut jb, &mut ring, T0 - 251 * MS, 48_000, 2, to_local, |_| {});
         assert_eq!(early.released, 0);
-        let on_time = release_due(&mut jb, &mut ring, T0 - 250 * MS, 48_000, 2, to_local);
+        let on_time = release_due(&mut jb, &mut ring, T0 - 250 * MS, 48_000, 2, to_local, |_| {});
         assert_eq!(on_time.released, 1);
+    }
+
+    #[test]
+    fn released_samples_can_be_shaped() {
+        let mut jb = buffer_with(0..1);
+        let mut ring = VecDeque::new();
+        release_due(&mut jb, &mut ring, T0, 48_000, 2, |ts| ts, |s| s.iter_mut().for_each(|x| *x *= -2.0));
+        assert!(ring.iter().skip(TARGET_SAMPLES).all(|s| *s == -2.0));
     }
 
     #[test]

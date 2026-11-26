@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use syncspeaker_audio::{new_sample_buffer, SharedSampleBuffer};
+use syncspeaker_audio::{new_sample_buffer, PlayerHandle, SharedSampleBuffer};
 use syncspeaker_engine::{ClientPipeline, HostPipeline, LocalClock};
 use syncspeaker_network::{StreamClient, StreamServer};
 use syncspeaker_protocol::{self as proto, AudioPacket};
@@ -78,13 +78,13 @@ async fn run(speakers: &[Speaker], seconds: u64) -> Run {
     let mut pipelines = Vec::new();
     let mut watches = Vec::new();
     for (i, speaker) in speakers.iter().enumerate() {
-        let ring = new_sample_buffer();
-        watches.push(watch(ring.clone(), stop.clone()));
+        let player = PlayerHandle::new();
+        watches.push(watch(player.buffer(), stop.clone()));
         let conn = StreamClient::new(format!("Computer {}", i + 2))
             .connect("127.0.0.1", port, CODE)
             .await
             .expect("client joins");
-        let pipeline = ClientPipeline::start(conn, ring, LocalClock::skewed(speaker.clock_skew_ns));
+        let pipeline = ClientPipeline::start(conn, player, LocalClock::skewed(speaker.clock_skew_ns));
         pipeline.set_trim_ms(speaker.trim_ms);
         pipelines.push(pipeline);
     }
@@ -265,7 +265,7 @@ async fn a_speaker_leaving_does_not_disturb_the_others() {
             .connect("127.0.0.1", port, CODE)
             .await
             .unwrap();
-        ClientPipeline::start(conn, new_sample_buffer(), LocalClock::system())
+        ClientPipeline::start(conn, PlayerHandle::new(), LocalClock::system())
     };
     let stays = join("Stays").await;
     let leaves = join("Leaves").await;
@@ -318,7 +318,7 @@ async fn client_reports_when_the_host_goes_away() {
         .connect("127.0.0.1", port, CODE)
         .await
         .unwrap();
-    let client = ClientPipeline::start(conn, new_sample_buffer(), LocalClock::system());
+    let client = ClientPipeline::start(conn, PlayerHandle::new(), LocalClock::system());
     assert!(client.is_connected());
 
     server.stop();

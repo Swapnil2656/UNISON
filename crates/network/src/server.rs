@@ -3,6 +3,7 @@
 //! Accepts client connections, checks the session code, and streams
 //! timestamped audio packets to all connected clients.
 
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -10,7 +11,7 @@ use anyhow::{Context, Result};
 use syncspeaker_protocol::{self as proto, AudioPacket, Message};
 use tokio::io::{AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, mpsc};
 use tokio::task::{JoinHandle, JoinSet};
 use tracing::{error, info, warn};
 
@@ -27,9 +28,20 @@ pub struct ConnectedClient {
     pub device_name: String,
     pub platform: proto::Platform,
     pub address: String,
+    /// The speaker's latest report about itself, once it has sent one
+    pub report: Option<proto::SpeakerReport>,
 }
 
 type ClientList = Arc<Mutex<Vec<ConnectedClient>>>;
+
+/// Something for one client's connection to do, besides streaming
+enum Control {
+    Send(Arc<Vec<u8>>),
+    /// Tell the client why, then close its connection
+    Remove(String),
+}
+
+type Controls = Arc<Mutex<HashMap<uuid::Uuid, mpsc::UnboundedSender<Control>>>>;
 
 /// Audio stream server
 pub struct StreamServer {
@@ -37,6 +49,7 @@ pub struct StreamServer {
     join_code: String,
     host_name: Option<String>,
     clients: ClientList,
+    controls: Controls,
     /// Broadcast channel for sending encoded messages to all client handler tasks
     audio_tx: broadcast::Sender<Arc<Vec<u8>>>,
     /// Accept loop; aborting it also aborts every client handler it spawned
@@ -53,6 +66,7 @@ impl StreamServer {
             join_code: join_code.into(),
             host_name: None,
             clients: Arc::new(Mutex::new(Vec::new())),
+            controls: Arc::new(Mutex::new(HashMap::new())),
             audio_tx,
             accept_task: Mutex::new(None),
         }
@@ -67,6 +81,23 @@ impl StreamServer {
     /// Snapshot of the currently connected clients
     pub fn clients(&self) -> Vec<ConnectedClient> {
         self.clients.lock().unwrap().clone()
+    }
+
+    /// Send a message to one client. False if it is not connected.
+    pub fn send_to(&self, device_id: uuid::Uuid, msg: &Message) -> bool {
+        let Ok(encoded) = proto::encode(msg) else { return false };
+        match self.controls.lock().unwrap().get(&device_id) {
+            Some(control) => control.send(Control::Send(Arc::new(encoded))).is_ok(),
+            None => false,
+        }
+    }
+
+    /// Disconnect one client, telling it `reason`. False if it is not connected.
+    pub fn remove_client(&self, device_id: uuid::Uuid, reason: &str) -> bool {
+        match self.controls.lock().unwrap().get(&device_id) {
+            Some(control) => control.send(Control::Remove(reason.to_string())).is_ok(),
+            None => false,
+        }
     }
 
     /// Send an audio packet to all connected clients
@@ -102,6 +133,7 @@ impl StreamServer {
         info!("SyncSpeaker server listening on {}", addr);
 
         let clients = self.clients.clone();
+        let controls = self.controls.clone();
         let audio_tx = self.audio_tx.clone();
         let join_code = self.join_code.clone();
         let host_name = self.host_name.clone();
@@ -115,12 +147,13 @@ impl StreamServer {
                         Ok((stream, peer_addr)) => {
                             info!("New connection from {}", peer_addr);
                             let clients = clients.clone();
+                            let controls = controls.clone();
                             let audio_rx = audio_tx.subscribe();
                             let join_code = join_code.clone();
                             let host_name = host_name.clone();
                             handlers.spawn(async move {
                                 let peer = peer_addr.to_string();
-                                match handle_client(stream, peer.clone(), join_code, host_name, clients, audio_rx).await {
+                                match handle_client(stream, peer.clone(), join_code, host_name, clients, controls, audio_rx).await {
                                     Ok(()) => info!("Client {} disconnected", peer),
                                     Err(e) => warn!("Client {} dropped: {:#}", peer, e),
                                 }
@@ -149,6 +182,7 @@ impl StreamServer {
             task.abort();
         }
         self.clients.lock().unwrap().clear();
+        self.controls.lock().unwrap().clear();
     }
 }
 
@@ -161,6 +195,7 @@ impl Drop for StreamServer {
 /// Removes a client from the list when its handler ends, however it ends.
 struct Registration {
     clients: ClientList,
+    controls: Controls,
     device_id: uuid::Uuid,
 }
 
@@ -170,6 +205,7 @@ impl Drop for Registration {
             .lock()
             .unwrap()
             .retain(|c| c.device_id != self.device_id);
+        self.controls.lock().unwrap().remove(&self.device_id);
     }
 }
 
@@ -187,6 +223,7 @@ async fn handle_client(
     join_code: String,
     host_name: Option<String>,
     clients: ClientList,
+    controls: Controls,
     mut audio_rx: broadcast::Receiver<Arc<Vec<u8>>>,
 ) -> Result<()> {
     let _ = stream.set_nodelay(true);
@@ -238,10 +275,14 @@ async fn handle_client(
             device_name: hello.device_name.clone(),
             platform: hello.platform,
             address,
+            report: None,
         });
     }
-    let _registration = Registration {
+    let (control_tx, mut control_rx) = mpsc::unbounded_channel();
+    controls.lock().unwrap().insert(hello.device_id, control_tx);
+    let registration = Registration {
         clients,
+        controls,
         device_id: hello.device_id,
     };
 
@@ -257,6 +298,19 @@ async fn handle_client(
                 }
                 Err(broadcast::error::RecvError::Closed) => return Ok(()), // host stopped
             },
+            control = control_rx.recv() => match control {
+                Some(Control::Send(bytes)) => send(&mut writer, &bytes).await?,
+                Some(Control::Remove(reason)) => {
+                    let notice = Message::Error(proto::ErrorMessage {
+                        code: proto::error_codes::REMOVED,
+                        message: reason,
+                    });
+                    let _ = send(&mut writer, &proto::encode(&notice)?).await;
+                    info!("Removed {} from the session", hello.device_name);
+                    return Ok(());
+                }
+                None => return Ok(()), // host stopped
+            },
             more = frames.fill(&mut reader) => {
                 if !more? {
                     return Ok(()); // client closed the connection
@@ -271,6 +325,12 @@ async fn handle_client(
                                 host_send_time: proto::now_ns(),
                             });
                             send(&mut writer, &proto::encode(&response)?).await?;
+                        }
+                        Message::SpeakerReport(report) => {
+                            let mut list = registration.clients.lock().unwrap();
+                            if let Some(client) = list.iter_mut().find(|c| c.device_id == hello.device_id) {
+                                client.report = Some(report);
+                            }
                         }
                         Message::Disconnect => return Ok(()),
                         _ => {}

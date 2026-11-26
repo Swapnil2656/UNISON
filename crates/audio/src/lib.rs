@@ -9,6 +9,7 @@ pub mod buffer;
 pub mod chunker;
 pub mod capture;
 pub mod scheduler;
+pub mod mixer;
 pub mod system_output;
 pub mod system_tap;
 #[cfg(target_os = "macos")]
@@ -20,5 +21,6 @@ pub use buffer::*;
 pub use chunker::*;
 pub use capture::*;
 pub use scheduler::*;
+pub use mixer::*;
 pub use system_output::*;
 pub use system_tap::*;
