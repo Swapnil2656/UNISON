@@ -91,9 +91,11 @@ async fn pause_resume_seek_and_stop() {
 
     player.play();
     tokio::time::sleep(Duration::from_millis(200)).await;
-    let before_pause = drain(&mut rx);
+    let mut before_pause = drain(&mut rx);
     assert!(!before_pause.is_empty());
     assert!(player.pause());
+    // Anything sent between that drain and the pause was sent while playing.
+    before_pause.extend(drain(&mut rx));
     let position = player.transport().position_ms;
     assert!((150..=260).contains(&position), "{position}");
 

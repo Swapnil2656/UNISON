@@ -167,11 +167,25 @@ async fn removing_a_speaker_tells_it_why() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn pausing_silences_speakers_at_once() {
-    let s = session().await;
+    let mut s = session().await;
     let (speaker, player) = join(s.port, "Kitchen").await;
     plays(&player, (0.4, 0.8)).await;
 
-    s.feeder.abort(); // the host stops sending...
+    // The host stops sending...
+    s.feeder.abort();
+    let _ = (&mut s.feeder).await;
+    // (a packet the feeder sent just before may still be on its way out;
+    // one that reached the speaker after the Pause would stay queued here,
+    // with no sound card to play it)
+    let mut sent = s._host.stats().packets_sent;
+    loop {
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        let now = s._host.stats().packets_sent;
+        if now == sent {
+            break;
+        }
+        sent = now;
+    }
     s.server.broadcast_message(&Message::Pause).unwrap(); // ...and says so
     until("buffers emptied", || {
         speaker.snapshot().buffer_ms == 0.0 && player.buffer().lock().unwrap().is_empty()
