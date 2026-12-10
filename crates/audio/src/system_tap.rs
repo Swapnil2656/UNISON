@@ -580,12 +580,13 @@ mod linux_tests {
         String::from_utf8_lossy(&out.stdout).into_owned()
     }
 
-    /// A 3-second 440 Hz tone as a WAV file
+    /// A 440 Hz tone as a WAV file, long enough to outlast the whole test:
+    /// the last check needs both players still running.
     fn tone_file() -> std::path::PathBuf {
         let path = std::env::temp_dir().join(format!("syncspeaker-tone-{}.wav", std::process::id()));
         let spec = hound::WavSpec { channels: 2, sample_rate: 48_000, bits_per_sample: 16, sample_format: hound::SampleFormat::Int };
         let mut w = hound::WavWriter::create(&path, spec).unwrap();
-        for n in 0..48_000 * 3 {
+        for n in 0..48_000 * 20 {
             let s = (0.3 * (n as f32 * 440.0 * std::f32::consts::TAU / 48_000.0).sin() * 32_767.0) as i16;
             w.write_sample(s).unwrap();
             w.write_sample(s).unwrap();
@@ -634,9 +635,19 @@ mod linux_tests {
             std::thread::sleep(Duration::from_millis(50));
         }
 
-        std::thread::sleep(Duration::from_millis(800));
-        let packets: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
-        let peak = packets.iter().flat_map(|p| p.samples.iter()).fold(0.0f32, |m, s| m.max(s.abs()));
+        // A new recording stream can take a second or two to deliver its
+        // first audio (about 1.5 s on the CI sound server), then runs
+        // steadily. Wait for the tone rather than a fixed time.
+        let mut packets = Vec::new();
+        let mut peak = 0.0f32;
+        let deadline = Instant::now() + Duration::from_secs(6);
+        while (packets.len() <= 20 || peak <= 0.1) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+            while let Ok(p) = rx.try_recv() {
+                peak = p.samples.iter().fold(peak, |m, s| m.max(s.abs()));
+                packets.push(p);
+            }
+        }
         println!("captured {} packets, peak {peak:.3}", packets.len());
         assert!(packets.len() > 20, "only {} packets", packets.len());
         assert!(peak > 0.1, "the tone did not reach the capture (peak {peak})");

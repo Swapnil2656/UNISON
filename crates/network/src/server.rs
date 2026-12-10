@@ -254,6 +254,28 @@ async fn handle_client(
         anyhow::bail!("wrong session code from {}", hello.device_name);
     }
 
+    // List the client before accepting it, so that by the time its connect
+    // returns the host already shows it. If accepting fails, dropping the
+    // registration takes it off the list again.
+    {
+        let mut list = clients.lock().unwrap();
+        list.retain(|c| c.device_id != hello.device_id);
+        list.push(ConnectedClient {
+            device_id: hello.device_id,
+            device_name: hello.device_name.clone(),
+            platform: hello.platform,
+            address: address.clone(),
+            report: None,
+        });
+    }
+    let (control_tx, mut control_rx) = mpsc::unbounded_channel();
+    controls.lock().unwrap().insert(hello.device_id, control_tx);
+    let registration = Registration {
+        clients,
+        controls,
+        device_id: hello.device_id,
+    };
+
     // Accept: tell the client what the stream looks like.
     let accept = Message::StreamInfo(proto::StreamInfo {
         stream_id: 1,
@@ -265,26 +287,7 @@ async fn handle_client(
         host_name,
     });
     send(&mut stream, &proto::encode(&accept)?).await?;
-
     info!("Client {} ({}) joined", hello.device_name, address);
-    {
-        let mut list = clients.lock().unwrap();
-        list.retain(|c| c.device_id != hello.device_id);
-        list.push(ConnectedClient {
-            device_id: hello.device_id,
-            device_name: hello.device_name.clone(),
-            platform: hello.platform,
-            address,
-            report: None,
-        });
-    }
-    let (control_tx, mut control_rx) = mpsc::unbounded_channel();
-    controls.lock().unwrap().insert(hello.device_id, control_tx);
-    let registration = Registration {
-        clients,
-        controls,
-        device_id: hello.device_id,
-    };
 
     let (mut reader, mut writer) = stream.into_split();
     let mut frames = FrameReader::new();
