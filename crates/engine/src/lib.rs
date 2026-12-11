@@ -7,6 +7,7 @@
 //! ```text
 //! host:    capture ─► packets ─┬─► jitter ─► (due on host clock)  ─► ring ─► speakers
 //!                              └─► network
+//! host:    file    ─► packets, pause/stop/seek ─► (same path, in order)
 //! client:  network ─► jitter ─► (due on host clock, mapped to the
 //!                                local clock by clock sync)        ─► ring ─► speakers
 //! ```
@@ -139,6 +140,28 @@ fn load_f32(cell: &AtomicU32) -> f32 {
     f32::from_bits(cell.load(Ordering::Relaxed))
 }
 
+/// What a host pipeline is fed: audio, or a jump in the timeline.
+///
+/// Both travel down the same channel so the host acts on them in the order
+/// they were produced. A pause sent separately could overtake audio still
+/// queued in the channel, and the speakers would clear their buffers and
+/// then play that stale audio.
+#[derive(Debug, Clone)]
+pub enum HostInput {
+    /// A chunk to send and play when it comes due
+    Audio(AudioPacket),
+    /// Tell the speakers `Message` (`Pause`, `Stop` or `Seek`), which makes
+    /// them drop what they have queued, and drop what the host's own
+    /// speakers have queued too
+    Flush(Message),
+}
+
+impl From<AudioPacket> for HostInput {
+    fn from(packet: AudioPacket) -> Self {
+        HostInput::Audio(packet)
+    }
+}
+
 /// Host side: sends packets to the clients and plays them locally, both on
 /// the same timeline.
 pub struct HostPipeline {
@@ -153,25 +176,29 @@ pub struct HostPipeline {
 }
 
 impl HostPipeline {
-    /// `packets` are timestamped on the host clock (the system clock).
-    /// `monitor` is the ring buffer of the host's own player, or `None` if
-    /// the host should stay silent.
-    pub fn start(
+    /// `packets` are timestamped on the host clock (the system clock): plain
+    /// `AudioPacket`s from live capture, or `HostInput`s from a source that
+    /// can also pause, stop or seek. `monitor` is the ring buffer of the
+    /// host's own player, or `None` if the host should stay silent.
+    pub fn start<T: Into<HostInput> + Send + 'static>(
         server: Arc<StreamServer>,
-        packets: UnboundedReceiver<AudioPacket>,
+        packets: UnboundedReceiver<T>,
         monitor: Option<SharedSampleBuffer>,
     ) -> Self {
         Self::start_with(Some(server), packets, monitor)
     }
 
     /// Play `packets` on this computer only, on schedule (previewing a file)
-    pub fn start_local(packets: UnboundedReceiver<AudioPacket>, monitor: SharedSampleBuffer) -> Self {
+    pub fn start_local<T: Into<HostInput> + Send + 'static>(
+        packets: UnboundedReceiver<T>,
+        monitor: SharedSampleBuffer,
+    ) -> Self {
         Self::start_with(None, packets, Some(monitor))
     }
 
-    fn start_with(
+    fn start_with<T: Into<HostInput> + Send + 'static>(
         server: Option<Arc<StreamServer>>,
-        mut packets: UnboundedReceiver<AudioPacket>,
+        mut packets: UnboundedReceiver<T>,
         monitor: Option<SharedSampleBuffer>,
     ) -> Self {
         enable_precise_timers();
@@ -185,23 +212,37 @@ impl HostPipeline {
             let jitter = jitter.clone();
             let gain = gain.clone();
             let stats = stats.clone();
-            let has_monitor = monitor.is_some();
+            let monitor = monitor.clone();
             tasks.push(tokio::spawn(async move {
-                while let Some(mut packet) = packets.recv().await {
-                    let g = load_f32(&gain);
-                    if g != 1.0 {
-                        packet.samples.iter_mut().for_each(|s| *s *= g);
-                    }
-                    record_levels(&stats, &packet.samples);
+                while let Some(input) = packets.recv().await {
+                    match input.into() {
+                        HostInput::Audio(mut packet) => {
+                            let g = load_f32(&gain);
+                            if g != 1.0 {
+                                packet.samples.iter_mut().for_each(|s| *s *= g);
+                            }
+                            record_levels(&stats, &packet.samples);
 
-                    if let Some(server) = &server {
-                        if let Err(e) = server.broadcast_audio(&packet) {
-                            warn!("Could not send audio packet: {}", e);
+                            if let Some(server) = &server {
+                                if let Err(e) = server.broadcast_audio(&packet) {
+                                    warn!("Could not send audio packet: {}", e);
+                                }
+                                stats.packets_sent.fetch_add(1, Ordering::Relaxed);
+                            }
+                            if monitor.is_some() {
+                                jitter.lock().unwrap().push(packet);
+                            }
                         }
-                        stats.packets_sent.fetch_add(1, Ordering::Relaxed);
-                    }
-                    if has_monitor {
-                        jitter.lock().unwrap().push(packet);
+                        // Everything sent before this is out of date: the
+                        // speakers get the message after the last of it.
+                        HostInput::Flush(message) => {
+                            if let Some(server) = &server {
+                                if let Err(e) = server.broadcast_message(&message) {
+                                    warn!("Could not send {:?}: {}", message, e);
+                                }
+                            }
+                            flush_local(&jitter, monitor.as_ref());
+                        }
                     }
                 }
                 info!("Audio source ended");
@@ -264,12 +305,12 @@ impl HostPipeline {
         self.monitor_delay_ns.load(Ordering::Relaxed) as f32 / 1_000_000.0
     }
 
-    /// Drop everything queued for the host's own speakers (pause, seek, stop)
+    /// Drop everything queued for the host's own speakers at once.
+    ///
+    /// Pause, stop and seek should rather be sent as `HostInput::Flush`
+    /// after the last packet: that also tells the speakers, in order.
     pub fn flush(&self) {
-        self.jitter.lock().unwrap().clear();
-        if let Some(ring) = &self.monitor {
-            ring.lock().unwrap().clear();
-        }
+        flush_local(&self.jitter, self.monitor.as_ref());
     }
 
     pub fn stats(&self) -> HostAudioStats {
@@ -279,6 +320,13 @@ impl HostPipeline {
             peak_right: load_f32(&self.stats.peak_right),
             rms: load_f32(&self.stats.rms),
         }
+    }
+}
+
+fn flush_local(jitter: &Mutex<JitterBuffer>, monitor: Option<&SharedSampleBuffer>) {
+    jitter.lock().unwrap().clear();
+    if let Some(ring) = monitor {
+        ring.lock().unwrap().clear();
     }
 }
 

@@ -4,6 +4,10 @@
 //! is due `playout_delay` after the moment it is "captured". Pausing,
 //! seeking and stopping restart that timeline; looping continues it without
 //! a gap.
+//!
+//! A pause, stop or seek is sent down the same channel as the chunks, as a
+//! `HostInput::Flush`, so it reaches the speakers after the last chunk of
+//! the old timeline and before the first of the new one.
 
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -12,9 +16,11 @@ use std::time::Duration;
 use anyhow::Result;
 use serde::Serialize;
 use syncspeaker_audio::FileStream;
-use syncspeaker_protocol::{self as proto, AudioPacket};
+use syncspeaker_protocol::{self as proto, AudioPacket, Message, SeekMessage};
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::task::JoinHandle;
+
+use crate::HostInput;
 
 const TICK: Duration = Duration::from_millis(5);
 
@@ -30,6 +36,9 @@ pub struct Transport {
 
 struct State {
     stream: FileStream,
+    /// Where chunks and timeline jumps go. Only used with the lock held, so
+    /// they go out in the order they happen.
+    packets: UnboundedSender<HostInput>,
     playing: bool,
     looping: bool,
     /// When the next chunk must be heard (host clock); `None` until playing
@@ -46,9 +55,10 @@ pub struct FilePlayer {
 
 impl FilePlayer {
     /// Open `path` and play it (if `play`) into `packets`
-    pub fn start(path: &Path, packets: UnboundedSender<AudioPacket>, playout_delay_ns: u64, play: bool) -> Result<Self> {
+    pub fn start(path: &Path, packets: UnboundedSender<HostInput>, playout_delay_ns: u64, play: bool) -> Result<Self> {
         let state = Arc::new(Mutex::new(State {
             stream: FileStream::open(path)?,
+            packets,
             playing: play,
             looping: false,
             next_timestamp: None,
@@ -59,7 +69,7 @@ impl FilePlayer {
             let state = state.clone();
             tokio::spawn(async move {
                 loop {
-                    if !produce_due(&state, &packets, playout_delay_ns) {
+                    if !produce_due(&state, playout_delay_ns) {
                         return; // nobody is listening any more
                     }
                     tokio::time::sleep(TICK).await;
@@ -78,27 +88,34 @@ impl FilePlayer {
     }
 
     /// Stop sending; the position is kept. Returns whether it was playing.
+    /// If it was, the speakers are told to drop what they have queued.
     pub fn pause(&self) -> bool {
         let mut state = self.state.lock().unwrap();
         let was = state.playing;
         state.playing = false;
         state.next_timestamp = None;
+        if was {
+            state.flush(Message::Pause);
+        }
         was
     }
 
-    /// Pause and go back to the start
+    /// Pause and go back to the start; the speakers drop what they have queued
     pub fn stop(&self) {
         let mut state = self.state.lock().unwrap();
         state.playing = false;
         state.next_timestamp = None;
         let _ = state.stream.seek(0);
+        state.flush(Message::Stop);
     }
 
+    /// Carry on from `position_ms`; the speakers drop what they have queued
     pub fn seek(&self, position_ms: u64) -> Result<()> {
         let mut state = self.state.lock().unwrap();
         state.stream.seek(position_ms)?;
-        // Start a new timeline: what was already sent is flushed by the caller.
+        // Start a new timeline.
         state.next_timestamp = None;
+        state.flush(Message::Seek(SeekMessage { position: position_ms * 1_000_000 }));
         Ok(())
     }
 
@@ -133,11 +150,19 @@ impl Drop for FilePlayer {
     }
 }
 
-/// Send every chunk whose moment has come. False once `packets` is closed.
-fn produce_due(state: &Mutex<State>, packets: &UnboundedSender<AudioPacket>, delay_ns: u64) -> bool {
+impl State {
+    /// Mark a jump in the timeline after everything already sent
+    fn flush(&self, message: Message) {
+        // An error only means nobody is listening any more.
+        let _ = self.packets.send(HostInput::Flush(message));
+    }
+}
+
+/// Send every chunk whose moment has come. False once the channel is closed.
+fn produce_due(state: &Mutex<State>, delay_ns: u64) -> bool {
     let mut state = state.lock().unwrap();
     if !state.playing {
-        return !packets.is_closed();
+        return !state.packets.is_closed();
     }
     let now = proto::now_ns();
     let mut next = state.next_timestamp.unwrap_or(now + delay_ns);
@@ -154,7 +179,7 @@ fn produce_due(state: &Mutex<State>, packets: &UnboundedSender<AudioPacket>, del
                 // The end: stop, ready to play again from the start.
                 state.playing = false;
                 state.next_timestamp = None;
-                return !packets.is_closed();
+                return !state.packets.is_closed();
             }
         };
         let packet = AudioPacket {
@@ -164,7 +189,7 @@ fn produce_due(state: &Mutex<State>, packets: &UnboundedSender<AudioPacket>, del
             samples: chunk,
         };
         state.sequence = state.sequence.wrapping_add(1);
-        if packets.send(packet).is_err() {
+        if state.packets.send(HostInput::Audio(packet)).is_err() {
             return false;
         }
         next += proto::CHUNK_DURATION_NS;

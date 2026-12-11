@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use syncspeaker_audio::PlayerHandle;
-use syncspeaker_engine::{ClientPipeline, ClientSnapshot, HostPipeline, LocalClock, SpeakerMixer};
+use syncspeaker_engine::{ClientPipeline, ClientSnapshot, HostInput, HostPipeline, LocalClock, SpeakerMixer};
 use syncspeaker_network::{StreamClient, StreamServer};
 use syncspeaker_protocol::{self as proto, AudioPacket, ChannelMode, Message, TestTone};
 use tokio::sync::mpsc::UnboundedSender;
@@ -17,7 +17,18 @@ struct Session {
     port: u16,
     mixer: Arc<SpeakerMixer>,
     _host: HostPipeline,
+    /// The host's input, shared with the feeder
+    input: UnboundedSender<HostInput>,
     feeder: tokio::task::JoinHandle<()>,
+}
+
+impl Session {
+    /// Stop the feeder. Once this returns its last packet is in the host's
+    /// input, so whatever is sent next goes out after it.
+    async fn stop_feeding(&mut self) {
+        self.feeder.abort();
+        let _ = (&mut self.feeder).await;
+    }
 }
 
 impl Drop for Session {
@@ -33,24 +44,23 @@ async fn session() -> Session {
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
     let host = HostPipeline::start(server.clone(), rx, None);
     let mixer = SpeakerMixer::start(server.clone());
-    let feeder = tokio::spawn(feed(tx));
-    Session { server, port, mixer, _host: host, feeder }
+    let feeder = tokio::spawn(feed(tx.clone()));
+    Session { server, port, mixer, _host: host, input: tx, feeder }
 }
 
-async fn feed(tx: UnboundedSender<AudioPacket>) {
+fn packet(sequence: u32, timestamp: u64, frame: (f32, f32)) -> HostInput {
+    let samples = (0..proto::SAMPLES_PER_CHUNK).map(|i| if i % 2 == 0 { frame.0 } else { frame.1 }).collect();
+    HostInput::Audio(AudioPacket { stream_id: 1, sequence, timestamp, samples })
+}
+
+async fn feed(tx: UnboundedSender<HostInput>) {
     // Short playout delay keeps the tests quick.
     let start = proto::now_ns() + 150_000_000;
     let mut tick = tokio::time::interval(Duration::from_millis(20));
     for sequence in 0u32.. {
         tick.tick().await;
-        let samples = (0..proto::SAMPLES_PER_CHUNK).map(|i| if i % 2 == 0 { 0.4 } else { 0.8 }).collect();
-        let packet = AudioPacket {
-            stream_id: 1,
-            sequence,
-            timestamp: start + sequence as u64 * proto::CHUNK_DURATION_NS,
-            samples,
-        };
-        if tx.send(packet).is_err() {
+        let timestamp = start + sequence as u64 * proto::CHUNK_DURATION_NS;
+        if tx.send(packet(sequence, timestamp, (0.4, 0.8))).is_err() {
             return;
         }
     }
@@ -80,6 +90,22 @@ fn last_frame(player: &PlayerHandle) -> Option<(f32, f32)> {
 
 fn id_of(server: &StreamServer, name: &str) -> uuid::Uuid {
     server.clients().into_iter().find(|c| c.device_name == name).unwrap().device_id
+}
+
+/// Nothing queued on the speaker, neither waiting for its time nor for the
+/// sound card
+fn silent(speaker: &ClientPipeline, player: &PlayerHandle) -> bool {
+    speaker.snapshot().buffer_ms == 0.0 && player.buffer().lock().unwrap().is_empty()
+}
+
+/// Silent now, and still silent `how_long` later
+async fn stays_silent(speaker: &ClientPipeline, player: &PlayerHandle, how_long: Duration) {
+    until("buffers emptied", || silent(speaker, player)).await;
+    let end = Instant::now() + how_long;
+    while Instant::now() < end {
+        assert!(silent(speaker, player), "audio from before the pause reached the speaker after it");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
 }
 
 async fn plays(player: &PlayerHandle, frame: (f32, f32)) {
@@ -171,26 +197,30 @@ async fn pausing_silences_speakers_at_once() {
     let (speaker, player) = join(s.port, "Kitchen").await;
     plays(&player, (0.4, 0.8)).await;
 
-    // The host stops sending...
-    s.feeder.abort();
-    let _ = (&mut s.feeder).await;
-    // (a packet the feeder sent just before may still be on its way out;
-    // one that reached the speaker after the Pause would stay queued here,
-    // with no sound card to play it)
-    let mut sent = s._host.stats().packets_sent;
-    loop {
-        tokio::time::sleep(Duration::from_millis(60)).await;
-        let now = s._host.stats().packets_sent;
-        if now == sent {
-            break;
-        }
-        sent = now;
+    s.stop_feeding().await; // the host stops sending...
+    s.input.send(HostInput::Flush(Message::Pause)).unwrap(); // ...and says so, right behind the last packet
+    stays_silent(&speaker, &player, Duration::from_millis(300)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn audio_sent_just_before_a_pause_is_never_played() {
+    let mut s = session().await;
+    let (speaker, player) = join(s.port, "Kitchen").await;
+    plays(&player, (0.4, 0.8)).await;
+    s.stop_feeding().await;
+
+    // A burst of audio with the pause right behind it, as a file player
+    // sends them when paused mid-burst. The pause must not overtake any of
+    // it: whatever arrived after the pause would be played.
+    let start = proto::now_ns() + 200_000_000;
+    for n in 0..25u32 {
+        let timestamp = start + n as u64 * proto::CHUNK_DURATION_NS;
+        s.input.send(packet(1_000_000 + n, timestamp, (0.6, 0.6))).unwrap();
     }
-    s.server.broadcast_message(&Message::Pause).unwrap(); // ...and says so
-    until("buffers emptied", || {
-        speaker.snapshot().buffer_ms == 0.0 && player.buffer().lock().unwrap().is_empty()
-    })
-    .await;
+    s.input.send(HostInput::Flush(Message::Pause)).unwrap();
+
+    // Long enough for the whole burst to have come due.
+    stays_silent(&speaker, &player, Duration::from_millis(900)).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

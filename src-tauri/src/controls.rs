@@ -120,13 +120,6 @@ fn with_file<R>(f: impl FnOnce(&HostSession, &FilePlayer) -> Result<R, String>) 
     })
 }
 
-/// Silence what the speakers and this computer have queued: used when the
-/// timeline jumps (pause, stop, seek)
-fn flush_everywhere(host: &HostSession, message: Message) {
-    let _ = host.server.broadcast_message(&message);
-    host.pipeline.flush();
-}
-
 #[tauri::command]
 pub fn play() -> Result<(), String> {
     with_file(|_, file| {
@@ -137,28 +130,26 @@ pub fn play() -> Result<(), String> {
 
 #[tauri::command]
 pub fn pause() -> Result<(), String> {
-    with_file(|host, file| {
-        if file.pause() {
-            flush_everywhere(host, Message::Pause);
-        }
+    // The file player tells the speakers (and this computer) to drop what
+    // they have queued, after the last chunk it sent: see `HostInput::Flush`.
+    with_file(|_, file| {
+        file.pause();
         Ok(())
     })
 }
 
 #[tauri::command]
 pub fn stop_playback() -> Result<(), String> {
-    with_file(|host, file| {
+    with_file(|_, file| {
         file.stop();
-        flush_everywhere(host, Message::Stop);
         Ok(())
     })
 }
 
 #[tauri::command]
 pub fn seek(position_ms: u64) -> Result<(), String> {
-    with_file(|host, file| {
+    with_file(|_, file| {
         file.seek(position_ms).map_err(|e| format!("{e:#}"))?;
-        flush_everywhere(host, Message::Seek(proto::SeekMessage { position: position_ms * 1_000_000 }));
         Ok(())
     })
 }

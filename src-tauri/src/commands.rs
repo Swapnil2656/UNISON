@@ -536,25 +536,26 @@ pub async fn start_host(
     } else {
         spawn_player(output_name.clone(), monitor.clone())?
     };
-    let (packet_tx, packet_rx) = tokio::sync::mpsc::unbounded_channel();
-    let (file, capture, stop_capture) = match (&source, &file_path) {
+    let monitor_ring = (!original_stays_audible).then(|| monitor.buffer());
+    // Live capture sends plain packets; a file also sends its pauses, stops
+    // and seeks down the same channel, so they stay in order with its audio.
+    let (file, capture, stop_capture, pipeline) = match (&source, &file_path) {
         (Some(source), _) => {
+            let (packet_tx, packet_rx) = tokio::sync::mpsc::unbounded_channel();
             let (stats, stop) = spawn_capture(source.clone(), packet_tx)?;
-            (None, Some(stats), Some(stop))
+            let pipeline = HostPipeline::start(server.clone(), packet_rx, monitor_ring);
+            (None, Some(stats), Some(stop), pipeline)
         }
         (None, Some(path)) => {
+            let (packet_tx, packet_rx) = tokio::sync::mpsc::unbounded_channel();
             let delay_ns = proto::PLAYOUT_DELAY_MS * 1_000_000;
             let player = FilePlayer::start(std::path::Path::new(path), packet_tx, delay_ns, true)
                 .map_err(|e| format!("{e:#}"))?;
-            (Some(player), None, None)
+            let pipeline = HostPipeline::start(server.clone(), packet_rx, monitor_ring);
+            (Some(player), None, None, pipeline)
         }
         (None, None) => unreachable!("either a file or a capture source"),
     };
-    let pipeline = HostPipeline::start(
-        server.clone(),
-        packet_rx,
-        (!original_stays_audible).then(|| monitor.buffer()),
-    );
     let mixer = SpeakerMixer::start(server.clone());
 
     // Make the session findable by its code on the local network.
