@@ -15,8 +15,10 @@
 //! tests with synthetic packets.
 
 pub mod file_player;
+pub mod queue;
 pub mod speakers;
 pub use file_player::{FilePlayer, Transport};
+pub use queue::{sanitize_upload_filename, HostQueueEntry, SessionQueue};
 pub use speakers::{effective_settings, SpeakerMixer, SpeakerSetup};
 
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
@@ -24,11 +26,14 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde::Serialize;
-use syncspeaker_audio::{apply_speaker_settings, release_due, JitterBuffer, PlayerHandle, SharedSampleBuffer};
+use syncspeaker_audio::{
+    apply_speaker_settings, opus_available, release_due, EqSettings, JitterBuffer, OpusDecoder,
+    OpusEncoder, PlayerHandle, SharedSampleBuffer, StereoEq,
+};
 use syncspeaker_network::{Connection, StreamServer};
-use syncspeaker_protocol::{self as proto, AudioPacket, Message, SpeakerReport, SpeakerSettings};
+use syncspeaker_protocol::{self as proto, AudioPacket, Message, QueueSnapshot, SpeakerReport, SpeakerSettings, TrackUploadError};
 use syncspeaker_sync::{ClockSync, SyncState};
-use tokio::sync::mpsc::UnboundedReceiver;
+use tokio::sync::mpsc::{self, UnboundedReceiver};
 use tokio::task::JoinHandle;
 use tracing::{info, warn};
 
@@ -147,6 +152,10 @@ pub struct HostPipeline {
     monitor: Option<SharedSampleBuffer>,
     /// Master gain applied to everything sent, as f32 bits
     gain: Arc<AtomicU32>,
+    /// Master 3-band EQ and soft limiter applied before broadcasting
+    eq: Arc<Mutex<EqSettings>>,
+    /// Opus bitrate in kbps when using compressed streaming (`0` = uncompressed PCM)
+    opus_bitrate_kbps: Arc<AtomicU32>,
     /// Delay of the host's own speakers, for aligning them with the others
     monitor_delay_ns: Arc<AtomicI64>,
     stats: Arc<HostStats>,
@@ -177,6 +186,8 @@ impl HostPipeline {
         enable_precise_timers();
         let jitter = Arc::new(Mutex::new(JitterBuffer::new(0, 5000, 20)));
         let gain = Arc::new(AtomicU32::new(1.0f32.to_bits()));
+        let eq = Arc::new(Mutex::new(EqSettings::default()));
+        let opus_bitrate_kbps = Arc::new(AtomicU32::new(0));
         let monitor_delay_ns = Arc::new(AtomicI64::new(0));
         let stats = Arc::new(HostStats::default());
         let mut tasks = Vec::new();
@@ -184,21 +195,58 @@ impl HostPipeline {
         {
             let jitter = jitter.clone();
             let gain = gain.clone();
+            let eq = eq.clone();
+            let opus_bitrate_kbps = opus_bitrate_kbps.clone();
             let stats = stats.clone();
             let has_monitor = monitor.is_some();
             tasks.push(tokio::spawn(async move {
+                let mut dsp = StereoEq::new(proto::DEFAULT_SAMPLE_RATE);
+                let mut opus_enc: Option<(u32, OpusEncoder)> = None;
                 while let Some(mut packet) = packets.recv().await {
                     let g = load_f32(&gain);
                     if g != 1.0 {
                         packet.samples.iter_mut().for_each(|s| *s *= g);
                     }
+                    let current_eq = *eq.lock().unwrap_or_else(|e| e.into_inner());
+                    dsp.set_settings(current_eq);
+                    dsp.process(&mut packet.samples);
                     record_levels(&stats, &packet.samples);
 
                     if let Some(server) = &server {
-                        if let Err(e) = server.broadcast_audio(&packet) {
+                        let kbps = opus_bitrate_kbps.load(Ordering::Relaxed);
+                        if kbps > 0 && opus_available() {
+                            if opus_enc.as_ref().is_none_or(|(b, _)| *b != kbps) {
+                                opus_enc = OpusEncoder::new(
+                                    proto::DEFAULT_SAMPLE_RATE,
+                                    proto::DEFAULT_CHANNELS,
+                                    kbps * 1000,
+                                )
+                                .ok()
+                                .map(|enc| (kbps, enc));
+                            }
+                            if let Some((_, enc)) = opus_enc.as_mut() {
+                                match enc.encode(&packet.samples) {
+                                    Ok(data) => {
+                                        let _ = server.broadcast_opus(&proto::OpusPacket {
+                                            stream_id: packet.stream_id,
+                                            sequence: packet.sequence,
+                                            timestamp: packet.timestamp,
+                                            data,
+                                        });
+                                        stats.packets_sent.fetch_add(1, Ordering::Relaxed);
+                                    }
+                                    Err(e) => warn!("Opus encode failed, falling back to PCM: {e}"),
+                                }
+                            } else if let Err(e) = server.broadcast_audio(&packet) {
+                                warn!("Could not send audio packet: {}", e);
+                            } else {
+                                stats.packets_sent.fetch_add(1, Ordering::Relaxed);
+                            }
+                        } else if let Err(e) = server.broadcast_audio(&packet) {
                             warn!("Could not send audio packet: {}", e);
+                        } else {
+                            stats.packets_sent.fetch_add(1, Ordering::Relaxed);
                         }
-                        stats.packets_sent.fetch_add(1, Ordering::Relaxed);
                     }
                     if has_monitor {
                         jitter.lock().unwrap().push(packet);
@@ -239,9 +287,32 @@ impl HostPipeline {
             jitter,
             monitor,
             gain,
+            eq,
+            opus_bitrate_kbps,
             monitor_delay_ns,
             stats,
         }
+    }
+
+    /// Enable or disable Opus compression on the broadcast stream.
+    /// Passing `0` switches back to uncompressed PCM.
+    pub fn set_opus_bitrate_kbps(&self, kbps: u32) {
+        let val = if kbps == 0 || !opus_available() { 0 } else { kbps.clamp(64, 320) };
+        self.opus_bitrate_kbps.store(val, Ordering::Relaxed);
+    }
+
+    pub fn opus_bitrate_kbps(&self) -> u32 {
+        self.opus_bitrate_kbps.load(Ordering::Relaxed)
+    }
+
+    /// Update the master 3-band EQ and soft limiter settings
+    pub fn set_eq(&self, settings: EqSettings) {
+        *self.eq.lock().unwrap_or_else(|e| e.into_inner()) = settings.clamped();
+    }
+
+    /// Current master EQ and limiter settings
+    pub fn eq(&self) -> EqSettings {
+        *self.eq.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Master gain for everything sent, 0.0 to 2.0 (+6 dB)
@@ -342,6 +413,9 @@ pub struct ClientPipeline {
     trim_ns: Arc<AtomicI64>,
     settings: Arc<Mutex<SpeakerSettings>>,
     packets_received: Arc<AtomicU64>,
+    queue: Arc<Mutex<QueueSnapshot>>,
+    last_upload_error: Arc<Mutex<Option<TrackUploadError>>>,
+    outgoing: mpsc::Sender<Message>,
     player: PlayerHandle,
     tasks: Vec<JoinHandle<()>>,
 }
@@ -364,6 +438,8 @@ impl ClientPipeline {
         let trim_ns = Arc::new(AtomicI64::new(0));
         let settings = Arc::new(Mutex::new(SpeakerSettings::default()));
         let packets_received = Arc::new(AtomicU64::new(0));
+        let queue = Arc::new(Mutex::new(QueueSnapshot::default()));
+        let last_upload_error = Arc::new(Mutex::new(None));
         let mut tasks = Vec::new();
 
         // Receive audio, clock-sync answers and instructions from the host.
@@ -374,14 +450,40 @@ impl ClientPipeline {
             let ended_reason = ended_reason.clone();
             let settings = settings.clone();
             let packets_received = packets_received.clone();
+            let queue = queue.clone();
+            let last_upload_error = last_upload_error.clone();
             let player = player.clone();
             let ring = ring.clone();
             tasks.push(tokio::spawn(async move {
+                let mut opus_dec: Option<OpusDecoder> = None;
                 while let Some(received) = incoming.recv().await {
                     match received.message {
                         Message::AudioData(packet) => {
                             packets_received.fetch_add(1, Ordering::Relaxed);
                             jitter.lock().unwrap().push(packet);
+                        }
+                        Message::AudioOpus(opus) => {
+                            if opus_dec.is_none() {
+                                opus_dec = OpusDecoder::new(
+                                    proto::DEFAULT_SAMPLE_RATE,
+                                    proto::DEFAULT_CHANNELS,
+                                )
+                                .ok();
+                            }
+                            if let Some(dec) = opus_dec.as_mut() {
+                                match dec.decode(&opus.data, proto::FRAMES_PER_CHUNK) {
+                                    Ok(samples) => {
+                                        packets_received.fetch_add(1, Ordering::Relaxed);
+                                        jitter.lock().unwrap().push(AudioPacket {
+                                            stream_id: opus.stream_id,
+                                            sequence: opus.sequence,
+                                            timestamp: opus.timestamp,
+                                            samples,
+                                        });
+                                    }
+                                    Err(e) => warn!("Could not decode Opus frame: {e}"),
+                                }
+                            }
                         }
                         Message::SyncResponse(resp) => sync.lock().unwrap().add_measurement(
                             resp.client_send_time,
@@ -391,6 +493,12 @@ impl ClientPipeline {
                         ),
                         Message::SpeakerSettings(new) => *settings.lock().unwrap() = new,
                         Message::TestTone(tone) => player.play_tone(tone.frequency_hz, tone.duration_ms),
+                        Message::QueueState(snapshot) => {
+                            *queue.lock().unwrap_or_else(|e| e.into_inner()) = snapshot;
+                        }
+                        Message::TrackUploadError(err) => {
+                            *last_upload_error.lock().unwrap_or_else(|e| e.into_inner()) = Some(err);
+                        }
                         // The host paused, stopped or jumped elsewhere in the
                         // file: what is queued here is no longer wanted.
                         Message::Pause | Message::Stop | Message::Seek(_) => {
@@ -432,6 +540,7 @@ impl ClientPipeline {
         }
 
         // Tell the host how this speaker is doing.
+        let outgoing_for_caller = outgoing.clone();
         {
             let sync = sync.clone();
             let jitter = jitter.clone();
@@ -508,9 +617,33 @@ impl ClientPipeline {
             trim_ns,
             settings,
             packets_received,
+            queue,
+            last_upload_error,
+            outgoing: outgoing_for_caller,
             player,
             tasks,
         }
+    }
+
+    /// Clone the outgoing message sender so callers can stream messages without
+    /// holding a lock around the pipeline across `.await`.
+    pub fn outgoing_sender(&self) -> mpsc::Sender<Message> {
+        self.outgoing.clone()
+    }
+
+    /// Send a control, queue, or upload message to the host.
+    pub async fn send_message(&self, msg: Message) -> bool {
+        self.outgoing.send(msg).await.is_ok()
+    }
+
+    /// Latest collaborative queue state received from the host.
+    pub fn queue_snapshot(&self) -> QueueSnapshot {
+        self.queue.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// Take the most recent track-upload error returned by the host, if any.
+    pub fn take_upload_error(&self) -> Option<TrackUploadError> {
+        self.last_upload_error.lock().unwrap_or_else(|e| e.into_inner()).take()
     }
 
     /// False once the host has gone away

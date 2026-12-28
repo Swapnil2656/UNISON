@@ -1,0 +1,32 @@
+[package]
+name = "syncspeaker-relay"
+version = "0.2.0"
+edition = "2021"
+license = "MIT"
+description = "Self-hostable WebSocket (ws/wss over port 443) relay for SyncSpeaker behind strict firewalls"
+
+[lib]
+name = "syncspeaker_relay"
+path = "src/lib.rs"
+
+[[bin]]
+name = "syncspeaker-relay"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+futures-util = "0.3"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["full"] }
+tokio-tungstenite = { version = "0.24", default-features = false, features = ["connect", "handshake", "rustls-tls-webpki-roots"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+
+[profile.release]
+codegen-units = 1
+lto = true
+opt-level = 3
+panic = "abort"
+strip = true

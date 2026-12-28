@@ -262,3 +262,50 @@ async fn second_host_on_the_same_port_gets_a_clear_error() {
     let err = second.start().await.err().expect("port is taken");
     assert!(format!("{err:#}").contains("already in use"), "{err:#}");
 }
+
+#[tokio::test]
+async fn encrypted_session_streams_audio_and_sync_end_to_end() {
+    let server = StreamServer::new(Some(0), CODE).with_encryption(true);
+    let port = server.start().await.unwrap().port();
+    assert!(server.is_encrypted());
+
+    let client = StreamClient::new("Encrypted Speaker".into());
+    let mut conn = client.connect("127.0.0.1", port, CODE).await.unwrap();
+    assert!(conn.encrypted);
+    assert!(conn.stream.encrypted);
+
+    let packet = AudioPacket {
+        stream_id: 7,
+        sequence: 42,
+        timestamp: 999_000,
+        samples: vec![0.25, -0.25, 0.5, -0.5],
+    };
+    server.broadcast_audio(&packet).unwrap();
+
+    let received = tokio::time::timeout(std::time::Duration::from_secs(2), conn.incoming.recv())
+        .await
+        .expect("timed out waiting for encrypted audio")
+        .expect("connection closed");
+    match received.message {
+        Message::AudioData(p) => {
+            assert_eq!(p.stream_id, 7);
+            assert_eq!(p.sequence, 42);
+            assert_eq!(p.timestamp, 999_000);
+            assert_eq!(p.samples, packet.samples);
+        }
+        other => panic!("Expected AudioData, got {:?}", other.msg_type()),
+    }
+
+    conn.outgoing
+        .send(Message::SyncRequest(proto::SyncRequest { client_send_time: 123 }))
+        .await
+        .unwrap();
+    let sync = tokio::time::timeout(std::time::Duration::from_secs(2), conn.incoming.recv())
+        .await
+        .expect("timed out waiting for encrypted sync response")
+        .expect("connection closed");
+    match sync.message {
+        Message::SyncResponse(r) => assert_eq!(r.client_send_time, 123),
+        other => panic!("Expected SyncResponse, got {:?}", other.msg_type()),
+    }
+}

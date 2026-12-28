@@ -5,10 +5,12 @@
 
 pub mod messages;
 pub mod codec;
+pub mod crypto;
 pub mod error;
 
 pub use messages::*;
 pub use codec::*;
+pub use crypto::*;
 pub use error::*;
 
 /// Protocol version

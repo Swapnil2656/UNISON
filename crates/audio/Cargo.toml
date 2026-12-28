@@ -11,6 +11,7 @@ syncspeaker-protocol = { workspace = true }
 syncspeaker-sync = { workspace = true }
 cpal = { workspace = true }
 hound = { workspace = true }
+symphonia = { version = "0.5", default-features = false, features = ["mp3", "flac", "ogg", "vorbis", "aac", "isomp4", "pcm"] }
 serde = { workspace = true }
 anyhow = { workspace = true }
 thiserror = { workspace = true }

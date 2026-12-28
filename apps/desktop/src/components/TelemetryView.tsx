@@ -1,5 +1,46 @@
 import React from "react";
+import { AlertTriangle, CheckCircle2, Info } from "lucide-react";
+import type { ClientSpeakerInfo } from "../lib/api";
 import { formatUptime, useAppStore } from "../store/useAppStore";
+
+function diagnoseSpeaker(c: ClientSpeakerInfo): {
+  grade: "Excellent" | "Good" | "Fair" | "Needs Attention";
+  tone: "emerald" | "amber" | "rose";
+  tips: string[];
+} {
+  const tips: string[] = [];
+  let score = 100;
+  if (!c.synced) {
+    score -= 35;
+    tips.push("Still locking clocks — keep the speaker connected for a few seconds.");
+  }
+  if (c.rtt_ms > 40) {
+    score -= 30;
+    tips.push(`High round-trip latency (${c.rtt_ms.toFixed(0)} ms). Move closer to the router or switch to 5 GHz Wi-Fi / Ethernet.`);
+  } else if (c.rtt_ms > 18) {
+    score -= 10;
+    tips.push(`Moderate RTT (${c.rtt_ms.toFixed(0)} ms) — stable, though 5 GHz Wi-Fi can tighten sync further.`);
+  }
+  if (c.packets_dropped > 50) {
+    score -= 35;
+    tips.push(`${c.packets_dropped.toLocaleString()} late/dropped packets. Reduce Wi-Fi congestion or lower concurrent streams.`);
+  } else if (c.packets_dropped > 0) {
+    score -= 12;
+    tips.push(`${c.packets_dropped} occasional late packet(s) skipped; normal on busy Wi-Fi.`);
+  }
+  if (c.output_latency_ms === null) {
+    tips.push("Sound card didn't report its latency. Use Acoustic Align (mic) or manual delay trim in Speaker Matrix.");
+  } else if (c.output_latency_ms > 80) {
+    tips.push(`High output latency (${c.output_latency_ms.toFixed(0)} ms) — likely Bluetooth or TV processing. Auto-Align can compensate.`);
+  }
+  if (tips.length === 0) {
+    tips.push("Locked and streaming cleanly with low jitter and zero drops.");
+  }
+  if (score >= 85) return { grade: "Excellent", tone: "emerald", tips };
+  if (score >= 65) return { grade: "Good", tone: "emerald", tips };
+  if (score >= 40) return { grade: "Fair", tone: "amber", tips };
+  return { grade: "Needs Attention", tone: "rose", tips };
+}
 
 const StatCard: React.FC<{ label: string; value: string; tone?: "default" | "emerald" | "amber" }> = ({
   label,
@@ -109,6 +150,43 @@ export const TelemetryView: React.FC = () => {
               </table>
             </div>
           </div>
+          {clients.length > 0 && (
+            <div className="lg-panel rounded-[26px] p-5 flex flex-col gap-3">
+              <div>
+                <h2 className="text-[15px] font-semibold text-white">Sync Health Troubleshooter</h2>
+                <p className="text-[11.5px] text-white/50">Automated per-speaker diagnostics with plain-English tips.</p>
+              </div>
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                {clients.map((c) => {
+                  const diag = diagnoseSpeaker(c);
+                  const badgeCls =
+                    diag.tone === "emerald"
+                      ? "lg-tint-emerald text-emerald-100"
+                      : diag.tone === "amber"
+                        ? "lg-tint-amber text-amber-100"
+                        : "lg-tint-rose text-rose-100";
+                  const Icon =
+                    diag.tone === "emerald" ? CheckCircle2 : diag.tone === "amber" ? Info : AlertTriangle;
+                  return (
+                    <div key={c.id} className="lg-card rounded-[18px] p-4 flex flex-col gap-2">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-[13.5px] font-semibold text-white truncate">{c.name}</span>
+                        <span className={`inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[10.5px] font-medium shrink-0 ${badgeCls}`}>
+                          <Icon className="w-3 h-3" />
+                          {diag.grade}
+                        </span>
+                      </div>
+                      <ul className="flex flex-col gap-1 text-[11.5px] text-white/68 list-disc pl-4">
+                        {diag.tips.map((tip, i) => (
+                          <li key={i}>{tip}</li>
+                        ))}
+                      </ul>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )}
         </>
       )}
 

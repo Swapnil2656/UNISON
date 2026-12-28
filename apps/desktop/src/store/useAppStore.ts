@@ -10,12 +10,14 @@ import type {
   ClientTelemetry,
   DiscoveredHostInfo,
   HostTelemetry,
+  MusicAppState,
   OutputDeviceInfo,
+  QueueSnapshot,
   SpeakerSettings,
   Transport,
 } from "../lib/api";
 
-export type View = "engine" | "matrix" | "telemetry";
+export type View = "engine" | "matrix" | "queue" | "telemetry";
 export type HostTab = "sound" | "file";
 
 export interface Notice {
@@ -102,6 +104,10 @@ export interface AppState {
   soundSource: string;
   customCode: string;
   internet: boolean;
+  encrypted: boolean;
+  useOpus: boolean;
+  opusBitrateKbps: number;
+  relayUrl: string;
   hostOutput: string;
   file: AudioFileInfo | null;
   audition: Transport | null;
@@ -116,6 +122,9 @@ export interface AppState {
   clients: ClientSpeakerInfo[];
   hostTelemetry: HostTelemetry | null;
   clientTelemetry: ClientTelemetry | null;
+  queue: QueueSnapshot;
+  musicApps: MusicAppState[];
+  speakerZones: Record<string, string>;
 
   busy: string | null;
   notice: Notice | null;
@@ -162,11 +171,27 @@ export interface AppState {
   setLocalMute: (muted: boolean) => Promise<void>;
   setTrim: (ms: number) => Promise<void>;
   setOutput: (device: string) => Promise<void>;
+
+  addToQueue: (filePath?: string) => Promise<void>;
+  removeFromQueue: (id: string) => Promise<void>;
+  moveInQueue: (fromIndex: number, toIndex: number) => Promise<void>;
+  queueNext: () => Promise<void>;
+  queuePrev: () => Promise<void>;
+  queueJump: (id: string) => Promise<void>;
+  queueClear: () => Promise<void>;
+  refreshMusicApps: () => Promise<void>;
+  controlMusicApp: (appName: string, action: "play_pause" | "next" | "prev") => Promise<void>;
+  setSpeakerZone: (speakerName: string, zone: string) => void;
+  setZoneMute: (zone: string, muted: boolean) => Promise<void>;
+  setZoneVolume: (zone: string, volume: number) => Promise<void>;
 }
 
 let auditionTimer: ReturnType<typeof setInterval> | null = null;
 let unlistenFns: Array<() => void> = [];
 let listenersBound = false;
+
+const RELAY_URL_KEY = "syncspeaker.relayUrl";
+const ZONES_KEY = "syncspeaker.zones";
 
 export const useAppStore = create<AppState>((set, get) => ({
   appInfo: null,
@@ -180,6 +205,10 @@ export const useAppStore = create<AppState>((set, get) => ({
   soundSource: "",
   customCode: "",
   internet: false,
+  encrypted: true,
+  useOpus: true,
+  opusBitrateKbps: 192,
+  relayUrl: typeof localStorage !== "undefined" ? localStorage.getItem(RELAY_URL_KEY) ?? "" : "",
   hostOutput: "",
   file: null,
   audition: null,
@@ -192,6 +221,9 @@ export const useAppStore = create<AppState>((set, get) => ({
   clients: [],
   hostTelemetry: null,
   clientTelemetry: null,
+  queue: { items: [], current_id: null },
+  musicApps: [],
+  speakerZones: readJson<Record<string, string>>(ZONES_KEY) ?? {},
 
   busy: null,
   notice: null,
@@ -221,9 +253,10 @@ export const useAppStore = create<AppState>((set, get) => ({
             set({ status });
             if (status.mode === "idle" && was && was !== "idle" && was !== "starting") {
               // The session ended (stopped here, host gone, or removed)
-              set({ clients: [], hostTelemetry: null, clientTelemetry: null });
+              set({ clients: [], hostTelemetry: null, clientTelemetry: null, queue: { items: [], current_id: null } });
             }
           }),
+          api.onQueue((queue) => set({ queue })),
           api.onClients((clients) => {
             set({ clients });
             // Speakers that come back get the settings they had last time
@@ -340,11 +373,13 @@ export const useAppStore = create<AppState>((set, get) => ({
   },
 
   startHosting: async () => {
-    const { hostTab, soundSource, file, customCode, internet, hostOutput } = get();
+    const { hostTab, soundSource, file, customCode, internet, encrypted, useOpus, opusBitrateKbps, relayUrl, hostOutput } = get();
     if (hostTab === "file" && !file) {
-      set({ notice: { kind: "error", text: "Choose a WAV file to share first." } });
+      set({ notice: { kind: "error", text: "Choose an audio file to share first." } });
       return;
     }
+    if (relayUrl.trim()) localStorage.setItem(RELAY_URL_KEY, relayUrl.trim());
+    else localStorage.removeItem(RELAY_URL_KEY);
     if (auditionTimer) clearInterval(auditionTimer);
     set({ busy: "host", notice: null, audition: null, restored: [] });
     try {
@@ -354,6 +389,10 @@ export const useAppStore = create<AppState>((set, get) => ({
         filePath: hostTab === "file" ? file!.file_path : null,
         outputDevice: hostOutput || null,
         internet,
+        encrypted,
+        useOpus,
+        opusBitrateKbps,
+        relayUrl: relayUrl.trim() || null,
       });
       set({ status: await api.getStatus(), view: "engine" });
     } catch (e) {
@@ -371,8 +410,11 @@ export const useAppStore = create<AppState>((set, get) => ({
     }
     if (auditionTimer) clearInterval(auditionTimer);
     set({ busy: "join", notice: null, audition: null, joinInput: text });
+    const { relayUrl } = get();
+    if (relayUrl.trim()) localStorage.setItem(RELAY_URL_KEY, relayUrl.trim());
+    else localStorage.removeItem(RELAY_URL_KEY);
     try {
-      const summary = await api.joinSession(text, get().joinOutput || null);
+      const summary = await api.joinSession(text, get().joinOutput || null, relayUrl.trim() || null);
       set({ status: await api.getStatus(), view: "engine", notice: { kind: "info", text: summary } });
     } catch (e) {
       get().fail(e);
@@ -582,11 +624,115 @@ export const useAppStore = create<AppState>((set, get) => ({
     set({ busy: "output" });
     try {
       await api.setOutputDevice(device);
-      set({ status: await api.getStatus() });
+      const match = get().outputDevices.find((d) => d.name === device);
+      set({
+        status: await api.getStatus(),
+        notice: match?.is_bluetooth
+          ? {
+              kind: "info",
+              text: `Switched output to Bluetooth speaker "${device}". If it trails other speakers, try ~${match.suggested_delay_ms ?? 150} ms delay alignment.`,
+            }
+          : null,
+      });
     } catch (e) {
       get().fail(e);
     } finally {
       set({ busy: null });
+    }
+  },
+
+  addToQueue: async (filePath) => {
+    try {
+      const path = filePath ?? (await api.pickAudioFile());
+      if (!path) return;
+      set({ busy: "queue" });
+      const queue = await api.queueAddFile(path);
+      set({ queue, notice: { kind: "info", text: "Added track to the collaborative queue." } });
+    } catch (e) {
+      get().fail(e);
+    } finally {
+      set({ busy: null });
+    }
+  },
+  removeFromQueue: async (id) => {
+    try {
+      await api.queueRemove(id);
+    } catch (e) {
+      get().fail(e);
+    }
+  },
+  moveInQueue: async (fromIndex, toIndex) => {
+    try {
+      await api.queueMove(fromIndex, toIndex);
+    } catch (e) {
+      get().fail(e);
+    }
+  },
+  queueNext: async () => {
+    try {
+      await api.queueAction({ action: "next" });
+    } catch (e) {
+      get().fail(e);
+    }
+  },
+  queuePrev: async () => {
+    try {
+      await api.queueAction({ action: "prev" });
+    } catch (e) {
+      get().fail(e);
+    }
+  },
+  queueJump: async (id) => {
+    try {
+      await api.queueAction({ action: "jump", id });
+    } catch (e) {
+      get().fail(e);
+    }
+  },
+  queueClear: async () => {
+    try {
+      await api.queueAction({ action: "clear" });
+    } catch (e) {
+      get().fail(e);
+    }
+  },
+  refreshMusicApps: async () => {
+    try {
+      const musicApps = await api.getMusicAppsState();
+      set({ musicApps });
+    } catch {
+      // Ignore outside macOS / permission denied
+    }
+  },
+  controlMusicApp: async (appName, action) => {
+    try {
+      await api.controlMusicApp(appName, action);
+      setTimeout(() => get().refreshMusicApps(), 300);
+    } catch (e) {
+      get().fail(e);
+    }
+  },
+  setSpeakerZone: (speakerName, zone) => {
+    const next = { ...get().speakerZones };
+    if (zone.trim()) next[speakerName] = zone.trim();
+    else delete next[speakerName];
+    writeJson(ZONES_KEY, next);
+    set({ speakerZones: next });
+  },
+  setZoneMute: async (zone, muted) => {
+    const members = get().clients.filter((c) => (get().speakerZones[c.name] || "Unassigned") === zone);
+    try {
+      await Promise.all(members.map((c) => get().speaker(c.id, { muted })));
+    } catch (e) {
+      get().fail(e);
+    }
+  },
+  setZoneVolume: async (zone, volume) => {
+    const members = get().clients.filter((c) => (get().speakerZones[c.name] || "Unassigned") === zone);
+    try {
+      await Promise.all(members.map((c) => get().speaker(c.id, { volume })));
+    } catch (e) {
+      get().fail(e);
     }
   },
 }));

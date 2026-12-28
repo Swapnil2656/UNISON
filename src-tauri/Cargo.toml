@@ -14,7 +14,7 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
-tauri = { version = "2", features = [] }
+tauri = { version = "2", features = ["tray-icon"] }
 tauri-plugin-opener = "2"
 tauri-plugin-dialog = "2"
 tauri-plugin-clipboard-manager = "2"
@@ -24,6 +24,7 @@ tokio = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 anyhow = { workspace = true }
+cpal = { workspace = true }
 uuid = { workspace = true }
 
 # Internal crates
@@ -33,6 +34,7 @@ syncspeaker-sync = { workspace = true }
 syncspeaker-network = { workspace = true }
 syncspeaker-discovery = { workspace = true }
 syncspeaker-engine = { workspace = true }
+syncspeaker-relay = { workspace = true }
 gethostname = "1"
 local-ip-address = "0.6.13"
 bore-cli = "0.6.0"

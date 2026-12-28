@@ -1,10 +1,11 @@
-//! Reading a WAV file as a stream of 20 ms packets
+//! Reading an audio file as a stream of 20 ms packets
 //!
-//! The file is read a piece at a time (an hour of audio would not fit in
-//! memory comfortably) and converted on the fly to the stream format,
-//! 48 kHz stereo f32, whatever the file's own rate, channels and sample
-//! type. Seeking jumps straight to the position in the file.
+//! Supports WAV natively (via `hound`) and MP3, FLAC, OGG/Vorbis, AAC, and
+//! M4A (via `symphonia`). Files are read a piece at a time and converted on
+//! the fly to the stream format, 48 kHz stereo f32, whatever the file's own
+//! rate, channels and sample type. Seeking jumps straight to the position.
 
+use std::collections::VecDeque;
 use std::fs::File;
 use std::io::BufReader;
 use std::path::{Path, PathBuf};
@@ -12,9 +13,20 @@ use std::path::{Path, PathBuf};
 use anyhow::{bail, Context, Result};
 use hound::{SampleFormat, WavReader};
 use serde::Serialize;
+use symphonia::core::audio::SampleBuffer;
+use symphonia::core::codecs::{Decoder, DecoderOptions, CODEC_TYPE_NULL};
+use symphonia::core::errors::Error as SymphoniaError;
+use symphonia::core::formats::{FormatOptions, FormatReader, SeekMode, SeekTo};
+use symphonia::core::io::MediaSourceStream;
+use symphonia::core::meta::MetadataOptions;
+use symphonia::core::probe::Hint;
+use symphonia::core::units::Time;
 use syncspeaker_protocol::{DEFAULT_SAMPLE_RATE, FRAMES_PER_CHUNK, SAMPLES_PER_CHUNK};
 
-/// What a WAV file holds, read from its header without decoding it
+/// File extensions supported by `FileStream` and `audio_file_info`
+pub const SUPPORTED_AUDIO_EXTENSIONS: &[&str] = &["wav", "mp3", "flac", "ogg", "m4a", "aac"];
+
+/// What an audio file holds, read from its header without decoding it all
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct AudioFileInfo {
     /// File name without the folder
@@ -27,29 +39,46 @@ pub struct AudioFileInfo {
     pub file_size_bytes: u64,
 }
 
-/// Read a WAV file's header. Fails with a clear message for anything else.
+/// Read an audio file's metadata. Fails with a clear message for corrupt or
+/// unsupported files.
 pub fn audio_file_info(path: &Path) -> Result<AudioFileInfo> {
-    let reader = open_wav(path)?;
-    let spec = reader.spec();
-    let frames = reader.duration() as u64;
+    let file_size_bytes = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let file_path = path.to_string_lossy().into_owned();
+
+    if let Ok(reader) = open_wav(path) {
+        let spec = reader.spec();
+        let frames = reader.duration() as u64;
+        return Ok(AudioFileInfo {
+            name,
+            file_path,
+            duration_ms: frames * 1000 / spec.sample_rate.max(1) as u64,
+            sample_rate: spec.sample_rate,
+            channels: spec.channels,
+            bit_depth: spec.bits_per_sample,
+            file_size_bytes,
+        });
+    }
+
+    let reader = open_symphonia(path)?;
     Ok(AudioFileInfo {
-        name: path
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default(),
-        file_path: path.to_string_lossy().into_owned(),
-        duration_ms: frames * 1000 / spec.sample_rate.max(1) as u64,
-        sample_rate: spec.sample_rate,
-        channels: spec.channels,
-        bit_depth: spec.bits_per_sample,
-        file_size_bytes: std::fs::metadata(path).map(|m| m.len()).unwrap_or(0),
+        name,
+        file_path,
+        duration_ms: reader.total_frames * 1000 / reader.sample_rate.max(1) as u64,
+        sample_rate: reader.sample_rate,
+        channels: reader.channels as u16,
+        bit_depth: reader.bits,
+        file_size_bytes,
     })
 }
 
 fn open_wav(path: &Path) -> Result<WavReader<BufReader<File>>> {
     let reader = WavReader::open(path).with_context(|| {
         format!(
-            "'{}' could not be read as a WAV file. SyncSpeaker plays WAV files.",
+            "'{}' could not be read as a WAV file.",
             path.file_name().map(|n| n.to_string_lossy()).unwrap_or_default()
         )
     })?;
@@ -63,15 +92,154 @@ fn open_wav(path: &Path) -> Result<WavReader<BufReader<File>>> {
     }
 }
 
-/// A WAV file, read as consecutive 20 ms chunks of 48 kHz stereo audio
+struct SymphoniaReader {
+    format: Box<dyn FormatReader>,
+    decoder: Box<dyn Decoder>,
+    track_id: u32,
+    sample_rate: u32,
+    channels: usize,
+    bits: u16,
+    total_frames: u64,
+    buffered: VecDeque<[f32; 2]>,
+    sample_buf: Option<SampleBuffer<f32>>,
+}
+
+fn open_symphonia(path: &Path) -> Result<SymphoniaReader> {
+    let file_name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let file = File::open(path)
+        .with_context(|| format!("Could not open '{file_name}'"))?;
+    let mss = MediaSourceStream::new(Box::new(file), Default::default());
+
+    let mut hint = Hint::new();
+    if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+        hint.with_extension(ext);
+    }
+
+    let probed = symphonia::default::get_probe()
+        .format(
+            &hint,
+            mss,
+            &FormatOptions::default(),
+            &MetadataOptions::default(),
+        )
+        .with_context(|| {
+            format!(
+                "'{file_name}' is not a supported audio file. Supported formats: WAV, MP3, FLAC, OGG, M4A, AAC."
+            )
+        })?;
+
+    let format = probed.format;
+    let track = format
+        .tracks()
+        .iter()
+        .find(|t| t.codec_params.codec != CODEC_TYPE_NULL)
+        .with_context(|| format!("'{file_name}' contains no playable audio track"))?;
+
+    let track_id = track.id;
+    let params = &track.codec_params;
+    let sample_rate = params
+        .sample_rate
+        .with_context(|| format!("'{file_name}' has no sample rate"))?;
+    let channels = params
+        .channels
+        .map(|c| c.count())
+        .unwrap_or(2)
+        .max(1);
+    let bits = params.bits_per_sample.unwrap_or(16) as u16;
+    let total_frames = params.n_frames.unwrap_or(0);
+
+    let decoder = symphonia::default::get_codecs()
+        .make(params, &DecoderOptions::default())
+        .with_context(|| format!("Could not decode '{file_name}'"))?;
+
+    Ok(SymphoniaReader {
+        format,
+        decoder,
+        track_id,
+        sample_rate,
+        channels,
+        bits,
+        total_frames,
+        buffered: VecDeque::with_capacity(4096),
+        sample_buf: None,
+    })
+}
+
+impl SymphoniaReader {
+    fn next_frame(&mut self) -> Option<[f32; 2]> {
+        while self.buffered.is_empty() {
+            let packet = match self.format.next_packet() {
+                Ok(p) => p,
+                Err(SymphoniaError::IoError(err))
+                    if err.kind() == std::io::ErrorKind::UnexpectedEof =>
+                {
+                    return None;
+                }
+                Err(_) => return None,
+            };
+            if packet.track_id() != self.track_id {
+                continue;
+            }
+            let decoded = match self.decoder.decode(&packet) {
+                Ok(d) => d,
+                Err(SymphoniaError::DecodeError(_)) => continue,
+                Err(_) => return None,
+            };
+            let ch = decoded.spec().channels.count().max(1);
+            let spec = *decoded.spec();
+            let duration = decoded.capacity() as u64;
+            let buf = self
+                .sample_buf
+                .get_or_insert_with(|| SampleBuffer::<f32>::new(duration, spec));
+            if buf.capacity() < decoded.frames() * ch {
+                *buf = SampleBuffer::<f32>::new(decoded.capacity() as u64, spec);
+            }
+            buf.copy_interleaved_ref(decoded);
+            let samples = buf.samples();
+            for frame in samples.chunks_exact(ch) {
+                let left = frame[0];
+                let right = if ch >= 2 { frame[1] } else { left };
+                self.buffered.push_back([left, right]);
+            }
+        }
+        self.buffered.pop_front()
+    }
+
+    fn seek(&mut self, position_ms: u64) -> Result<()> {
+        let secs = position_ms / 1000;
+        let frac = (position_ms % 1000) as f64 / 1000.0;
+        let _ = self.format.seek(
+            SeekMode::Accurate,
+            SeekTo::Time {
+                time: Time::new(secs, frac),
+                track_id: Some(self.track_id),
+            },
+        )?;
+        self.decoder.reset();
+        self.buffered.clear();
+        Ok(())
+    }
+}
+
+enum SourceBackend {
+    Wav {
+        reader: WavReader<BufReader<File>>,
+        format: SampleFormat,
+    },
+    Symphonia(Box<SymphoniaReader>),
+}
+
+/// An audio file, read as consecutive 20 ms chunks of 48 kHz stereo audio
 pub struct FileStream {
     path: PathBuf,
-    reader: WavReader<BufReader<File>>,
+    backend: SourceBackend,
     channels: usize,
     sample_rate: u32,
-    format: SampleFormat,
     bits: u16,
-    /// Frames in the file
+    /// Frames in the file (may be 0 for streams without known duration)
     total_frames: u64,
     /// Next frame of the file to read
     file_pos: u64,
@@ -88,18 +256,37 @@ pub struct FileStream {
 
 impl FileStream {
     pub fn open(path: &Path) -> Result<Self> {
-        let reader = open_wav(path)?;
-        let spec = reader.spec();
+        let (backend, sample_rate, channels, bits, total_frames) = if let Ok(reader) = open_wav(path) {
+            let spec = reader.spec();
+            let frames = reader.duration() as u64;
+            (
+                SourceBackend::Wav {
+                    reader,
+                    format: spec.sample_format,
+                },
+                spec.sample_rate,
+                spec.channels as usize,
+                spec.bits_per_sample,
+                frames,
+            )
+        } else {
+            let reader = open_symphonia(path)?;
+            let sr = reader.sample_rate;
+            let ch = reader.channels;
+            let bits = reader.bits;
+            let frames = reader.total_frames;
+            (SourceBackend::Symphonia(Box::new(reader)), sr, ch, bits, frames)
+        };
+
         let mut stream = Self {
             path: path.to_path_buf(),
-            total_frames: reader.duration() as u64,
-            reader,
-            channels: spec.channels as usize,
-            sample_rate: spec.sample_rate,
-            format: spec.sample_format,
-            bits: spec.bits_per_sample,
+            backend,
+            channels,
+            sample_rate,
+            bits,
+            total_frames,
             file_pos: 0,
-            step: spec.sample_rate as f64 / DEFAULT_SAMPLE_RATE as f64,
+            step: sample_rate as f64 / DEFAULT_SAMPLE_RATE as f64,
             frac: 0.0,
             prev: [0.0; 2],
             cur: [0.0; 2],
@@ -115,15 +302,20 @@ impl FileStream {
     }
 
     pub fn duration_ms(&self) -> u64 {
-        self.total_frames * 1000 / self.sample_rate as u64
+        self.total_frames * 1000 / self.sample_rate.max(1) as u64
     }
 
     /// Where the next chunk starts, in milliseconds from the beginning
     pub fn position_ms(&self) -> u64 {
         // Converted audio still waiting has not been handed out yet.
         let pending_ms = (self.pending.len() / 2) as u64 * 1000 / DEFAULT_SAMPLE_RATE as u64;
-        let read_ms = self.file_pos.saturating_sub(1) * 1000 / self.sample_rate as u64;
-        read_ms.saturating_sub(pending_ms).min(self.duration_ms())
+        let read_ms = self.file_pos.saturating_sub(1) * 1000 / self.sample_rate.max(1) as u64;
+        let pos = read_ms.saturating_sub(pending_ms);
+        if self.total_frames > 0 {
+            pos.min(self.duration_ms())
+        } else {
+            pos
+        }
     }
 
     pub fn at_end(&self) -> bool {
@@ -132,10 +324,27 @@ impl FileStream {
 
     /// Continue from `position_ms`
     pub fn seek(&mut self, position_ms: u64) -> Result<()> {
-        let frame = (position_ms.min(self.duration_ms()) * self.sample_rate as u64 / 1000).min(self.total_frames);
-        self.reader
-            .seek(frame as u32)
-            .context("Could not seek in the WAV file")?;
+        let clamped_ms = if self.total_frames > 0 {
+            position_ms.min(self.duration_ms())
+        } else {
+            position_ms
+        };
+        let frame = clamped_ms * self.sample_rate as u64 / 1000;
+        let frame = if self.total_frames > 0 {
+            frame.min(self.total_frames)
+        } else {
+            frame
+        };
+        match &mut self.backend {
+            SourceBackend::Wav { reader, .. } => {
+                reader
+                    .seek(frame as u32)
+                    .context("Could not seek in the WAV file")?;
+            }
+            SourceBackend::Symphonia(reader) => {
+                reader.seek(clamped_ms).context("Could not seek in the audio file")?;
+            }
+        }
         self.file_pos = frame;
         self.frac = 0.0;
         self.pending.clear();
@@ -161,15 +370,17 @@ impl FileStream {
 
     /// Load the first two frames the interpolation works between
     fn prime(&mut self) {
-        self.prev = self.read_frame().unwrap_or([0.0; 2]);
+        let Some(first) = self.read_frame() else {
+            self.prev = [0.0; 2];
+            self.cur = [0.0; 2];
+            self.at_end = true;
+            return;
+        };
+        self.prev = first;
         match self.read_frame() {
             Some(frame) => self.cur = frame,
             None => {
                 self.cur = self.prev;
-                self.at_end = self.total_frames == 0 || self.file_pos >= self.total_frames;
-                if self.total_frames == 0 {
-                    return;
-                }
                 // A one-frame file (or the very last frame): emit it once.
                 self.pending.extend_from_slice(&self.prev);
                 self.at_end = true;
@@ -202,30 +413,35 @@ impl FileStream {
     /// One frame of the file as (left, right): mono is copied to both,
     /// channels beyond the first two are left out
     fn read_frame(&mut self) -> Option<[f32; 2]> {
-        if self.file_pos >= self.total_frames {
-            return None;
-        }
-        let mut frame = [0.0f32; 2];
-        for c in 0..self.channels {
-            let sample = self.read_sample()?;
-            if c < 2 {
-                frame[c] = sample;
+        match &mut self.backend {
+            SourceBackend::Wav { reader, format } => {
+                if self.file_pos >= self.total_frames {
+                    return None;
+                }
+                let mut frame = [0.0f32; 2];
+                for c in 0..self.channels {
+                    let sample = match (*format, self.bits) {
+                        (SampleFormat::Float, _) => reader.samples::<f32>().next()?.ok(),
+                        (SampleFormat::Int, 8) => reader.samples::<i8>().next()?.ok().map(|s| s as f32 / 128.0),
+                        (SampleFormat::Int, 16) => reader.samples::<i16>().next()?.ok().map(|s| s as f32 / 32_768.0),
+                        (SampleFormat::Int, 24) => reader.samples::<i32>().next()?.ok().map(|s| s as f32 / 8_388_608.0),
+                        (SampleFormat::Int, _) => reader.samples::<i32>().next()?.ok().map(|s| s as f32 / 2_147_483_648.0),
+                    }?;
+                    if let Some(slot) = frame.get_mut(c) {
+                        *slot = sample;
+                    }
+                }
+                if self.channels == 1 {
+                    frame[1] = frame[0];
+                }
+                self.file_pos += 1;
+                Some(frame)
             }
-        }
-        if self.channels == 1 {
-            frame[1] = frame[0];
-        }
-        self.file_pos += 1;
-        Some(frame)
-    }
-
-    fn read_sample(&mut self) -> Option<f32> {
-        match (self.format, self.bits) {
-            (SampleFormat::Float, _) => self.reader.samples::<f32>().next()?.ok(),
-            (SampleFormat::Int, 8) => self.reader.samples::<i8>().next()?.ok().map(|s| s as f32 / 128.0),
-            (SampleFormat::Int, 16) => self.reader.samples::<i16>().next()?.ok().map(|s| s as f32 / 32_768.0),
-            (SampleFormat::Int, 24) => self.reader.samples::<i32>().next()?.ok().map(|s| s as f32 / 8_388_608.0),
-            (SampleFormat::Int, _) => self.reader.samples::<i32>().next()?.ok().map(|s| s as f32 / 2_147_483_648.0),
+            SourceBackend::Symphonia(reader) => {
+                let frame = reader.next_frame()?;
+                self.file_pos += 1;
+                Some(frame)
+            }
         }
     }
 }
@@ -358,11 +574,11 @@ mod tests {
     }
 
     #[test]
-    fn non_wav_files_are_refused_clearly() {
+    fn corrupt_audio_files_are_refused_clearly() {
         let path = std::env::temp_dir().join(format!("syncspeaker-test-{}.mp3", std::process::id()));
-        std::fs::write(&path, b"ID3 not a wav").unwrap();
+        std::fs::write(&path, b"not a valid audio file").unwrap();
         let error = format!("{:#}", audio_file_info(&path).unwrap_err());
-        assert!(error.contains("could not be read as a WAV file"), "{error}");
+        assert!(error.contains("not a supported audio file"), "{error}");
         assert!(FileStream::open(&path).is_err());
         let _ = std::fs::remove_file(path);
     }

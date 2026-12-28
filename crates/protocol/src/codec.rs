@@ -126,6 +126,13 @@ fn encode_payload(msg: &Message) -> Result<Vec<u8>, ProtocolError> {
                 buf.write_f32::<LittleEndian>(sample)?;
             }
         }
+        Message::AudioOpus(packet) => {
+            buf.write_u32::<LittleEndian>(packet.stream_id)?;
+            buf.write_u32::<LittleEndian>(packet.sequence)?;
+            buf.write_u64::<LittleEndian>(packet.timestamp)?;
+            buf.write_u32::<LittleEndian>(packet.data.len() as u32)?;
+            buf.write_all(&packet.data)?;
+        }
         Message::Play | Message::Pause | Message::Stop | Message::Disconnect => {
             // No payload
         }
@@ -159,6 +166,52 @@ fn encode_payload(msg: &Message) -> Result<Vec<u8>, ProtocolError> {
         }
         Message::Heartbeat(hb) => {
             buf.write_u64::<LittleEndian>(hb.timestamp)?;
+        }
+        Message::QueueState(q) => {
+            let json = serde_json::to_vec(q)
+                .map_err(|e| ProtocolError::InvalidPayload(e.to_string()))?;
+            buf.write_all(&json)?;
+        }
+        Message::QueueRemove(r) => {
+            let json = serde_json::to_vec(r)
+                .map_err(|e| ProtocolError::InvalidPayload(e.to_string()))?;
+            buf.write_all(&json)?;
+        }
+        Message::QueueMove(m) => {
+            let json = serde_json::to_vec(m)
+                .map_err(|e| ProtocolError::InvalidPayload(e.to_string()))?;
+            buf.write_all(&json)?;
+        }
+        Message::QueueAction(cmd) => {
+            let json = serde_json::to_vec(cmd)
+                .map_err(|e| ProtocolError::InvalidPayload(e.to_string()))?;
+            buf.write_all(&json)?;
+        }
+        Message::TrackUploadStart(s) => {
+            let json = serde_json::to_vec(s)
+                .map_err(|e| ProtocolError::InvalidPayload(e.to_string()))?;
+            buf.write_all(&json)?;
+        }
+        Message::TrackUploadChunk(chunk) => {
+            write_short_str(&mut buf, &chunk.upload_id)?;
+            buf.write_u32::<LittleEndian>(chunk.data.len() as u32)?;
+            buf.write_all(&chunk.data)?;
+        }
+        Message::TrackUploadEnd(e) => {
+            let json = serde_json::to_vec(e)
+                .map_err(|err| ProtocolError::InvalidPayload(err.to_string()))?;
+            buf.write_all(&json)?;
+        }
+        Message::TrackUploadError(e) => {
+            let json = serde_json::to_vec(e)
+                .map_err(|err| ProtocolError::InvalidPayload(err.to_string()))?;
+            buf.write_all(&json)?;
+        }
+        Message::KeyExchange(pub_key) => {
+            buf.write_all(pub_key)?;
+        }
+        Message::EncryptedFrame(sealed) => {
+            buf.write_all(sealed)?;
         }
         Message::Error(err) => {
             buf.write_u8(err.code)?;
@@ -278,6 +331,26 @@ fn decode_payload(msg_type: MessageType, payload: &[u8]) -> Result<Message, Prot
                 samples,
             }))
         }
+        MessageType::AudioOpus => {
+            let stream_id = cursor.read_u32::<LittleEndian>()?;
+            let sequence = cursor.read_u32::<LittleEndian>()?;
+            let timestamp = cursor.read_u64::<LittleEndian>()?;
+            let data_len = cursor.read_u32::<LittleEndian>()? as usize;
+            let remaining = payload.len().saturating_sub(cursor.position() as usize);
+            if data_len > remaining {
+                return Err(ProtocolError::InvalidPayload(format!(
+                    "declared {data_len} opus bytes, only {remaining} bytes available"
+                )));
+            }
+            let mut data = vec![0u8; data_len];
+            cursor.read_exact(&mut data)?;
+            Ok(Message::AudioOpus(OpusPacket {
+                stream_id,
+                sequence,
+                timestamp,
+                data,
+            }))
+        }
         MessageType::Play => Ok(Message::Play),
         MessageType::Pause => Ok(Message::Pause),
         MessageType::Stop => Ok(Message::Stop),
@@ -326,6 +399,66 @@ fn decode_payload(msg_type: MessageType, payload: &[u8]) -> Result<Message, Prot
             let timestamp = cursor.read_u64::<LittleEndian>()?;
             Ok(Message::Heartbeat(HeartbeatMessage { timestamp }))
         }
+        MessageType::QueueState => {
+            let q: QueueSnapshot = serde_json::from_slice(payload)
+                .map_err(|e| ProtocolError::InvalidPayload(e.to_string()))?;
+            Ok(Message::QueueState(q))
+        }
+        MessageType::QueueRemove => {
+            let r: QueueRemoveMessage = serde_json::from_slice(payload)
+                .map_err(|e| ProtocolError::InvalidPayload(e.to_string()))?;
+            Ok(Message::QueueRemove(r))
+        }
+        MessageType::QueueMove => {
+            let m: QueueMoveMessage = serde_json::from_slice(payload)
+                .map_err(|e| ProtocolError::InvalidPayload(e.to_string()))?;
+            Ok(Message::QueueMove(m))
+        }
+        MessageType::QueueAction => {
+            let cmd: QueueCommand = serde_json::from_slice(payload)
+                .map_err(|e| ProtocolError::InvalidPayload(e.to_string()))?;
+            Ok(Message::QueueAction(cmd))
+        }
+        MessageType::TrackUploadStart => {
+            let s: TrackUploadStart = serde_json::from_slice(payload)
+                .map_err(|e| ProtocolError::InvalidPayload(e.to_string()))?;
+            Ok(Message::TrackUploadStart(s))
+        }
+        MessageType::TrackUploadChunk => {
+            let upload_id = read_short_str(&mut cursor)?;
+            let data_len = cursor.read_u32::<LittleEndian>()? as usize;
+            let remaining = payload.len().saturating_sub(cursor.position() as usize);
+            if data_len > remaining {
+                return Err(ProtocolError::InvalidPayload(format!(
+                    "declared {data_len} upload bytes, only {remaining} bytes available"
+                )));
+            }
+            let mut data = vec![0u8; data_len];
+            cursor.read_exact(&mut data)?;
+            Ok(Message::TrackUploadChunk(TrackUploadChunk { upload_id, data }))
+        }
+        MessageType::TrackUploadEnd => {
+            let e: TrackUploadEnd = serde_json::from_slice(payload)
+                .map_err(|err| ProtocolError::InvalidPayload(err.to_string()))?;
+            Ok(Message::TrackUploadEnd(e))
+        }
+        MessageType::TrackUploadError => {
+            let e: TrackUploadError = serde_json::from_slice(payload)
+                .map_err(|err| ProtocolError::InvalidPayload(err.to_string()))?;
+            Ok(Message::TrackUploadError(e))
+        }
+        MessageType::KeyExchange => {
+            if payload.len() != 32 {
+                return Err(ProtocolError::InvalidPayload(format!(
+                    "expected 32-byte public key, got {}",
+                    payload.len()
+                )));
+            }
+            let mut key = [0u8; 32];
+            key.copy_from_slice(payload);
+            Ok(Message::KeyExchange(key))
+        }
+        MessageType::EncryptedFrame => Ok(Message::EncryptedFrame(payload.to_vec())),
         MessageType::Error => {
             let code = cursor.read_u8()?;
             let msg_len = cursor.read_u16::<LittleEndian>()? as usize;
@@ -556,6 +689,44 @@ mod tests {
                 assert!((vol.volume - 0.75).abs() < f32::EPSILON);
             }
             _ => panic!("Expected Volume"),
+        }
+    }
+
+    #[test]
+    fn test_roundtrip_queue_and_upload_messages() {
+        let queue = QueueSnapshot {
+            items: vec![QueueItem {
+                id: "q1".into(),
+                title: "Track One".into(),
+                file_name: "track.mp3".into(),
+                duration_ms: 185_000,
+                added_by: "Alex".into(),
+                added_by_id: uuid::Uuid::new_v4(),
+                source: "upload".into(),
+            }],
+            current_id: Some("q1".into()),
+        };
+        let (decoded, _) = decode(&encode(&Message::QueueState(queue.clone())).unwrap()).unwrap();
+        match decoded {
+            Message::QueueState(q) => assert_eq!(q, queue),
+            _ => panic!("Expected QueueState"),
+        }
+
+        let cmd = QueueCommand::Jump { id: "q1".into() };
+        let (decoded, _) = decode(&encode(&Message::QueueAction(cmd.clone())).unwrap()).unwrap();
+        match decoded {
+            Message::QueueAction(c) => assert_eq!(c, cmd),
+            _ => panic!("Expected QueueAction"),
+        }
+
+        let chunk = TrackUploadChunk {
+            upload_id: "up-1".into(),
+            data: vec![1, 2, 3, 4, 5],
+        };
+        let (decoded, _) = decode(&encode(&Message::TrackUploadChunk(chunk.clone())).unwrap()).unwrap();
+        match decoded {
+            Message::TrackUploadChunk(c) => assert_eq!(c, chunk),
+            _ => panic!("Expected TrackUploadChunk"),
         }
     }
 }

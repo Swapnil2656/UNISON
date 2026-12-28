@@ -108,11 +108,20 @@ pub(crate) enum SourceKind {
 }
 
 pub(crate) struct HostSession {
+    pub(crate) host_id: uuid::Uuid,
     pub(crate) code: String,
     pub(crate) server: Arc<StreamServer>,
     pub(crate) source_kind: SourceKind,
-    /// Plays the WAV file being shared, if that is the source
+    /// Plays the audio file being shared, if that is the source
     pub(crate) file: Option<FilePlayer>,
+    /// Shared packet sink so switching queued tracks keeps the session alive
+    pub(crate) packet_tx: tokio::sync::mpsc::UnboundedSender<proto::AudioPacket>,
+    /// Collaborative queue owned by the host
+    pub(crate) queue: syncspeaker_engine::SessionQueue,
+    /// Temporary upload folder cleaned up when hosting stops
+    upload_dir: std::path::PathBuf,
+    /// Handles queue edits and uploads from connected clients
+    queue_task: Option<JoinHandle<()>>,
     /// Per-speaker settings, kept in step with the speakers
     pub(crate) mixer: Arc<SpeakerMixer>,
     /// The host's own speakers
@@ -124,9 +133,9 @@ pub(crate) struct HostSession {
     pub(crate) output_device: String,
     /// Whether the capture device can also be the system's sound output
     /// (true for loopback devices such as BlackHole)
-    can_route_system_sound: bool,
+    pub(crate) can_route_system_sound: bool,
     /// Capturing with the operating system's own capture (no loopback device)
-    builtin_capture: bool,
+    pub(crate) builtin_capture: bool,
     /// This computer's speakers play the original live, ahead of the others
     /// (Windows' built-in capture); SyncSpeaker does not play here
     pub(crate) original_stays_audible: bool,
@@ -134,7 +143,7 @@ pub(crate) struct HostSession {
     /// session changed it
     restore_output: Option<String>,
     /// Live capture measurements; `None` when sharing a file
-    capture: Option<Arc<audio::CaptureStats>>,
+    pub(crate) capture: Option<Arc<audio::CaptureStats>>,
     pub(crate) started_ns: u64,
     relay: Arc<Mutex<RelayState>>,
     relay_task: Option<JoinHandle<()>>,
@@ -142,7 +151,7 @@ pub(crate) struct HostSession {
     /// Master gain in dB, as last set
     pub(crate) gain_db: f32,
     // Dropping these ends the audio threads.
-    _stop_capture: Option<std_mpsc::Sender<()>>,
+    pub(crate) _stop_capture: Option<std_mpsc::Sender<()>>,
     pub(crate) stop_player: std_mpsc::Sender<()>,
 }
 
@@ -193,6 +202,11 @@ impl HostSession {
 impl Drop for HostSession {
     fn drop(&mut self) {
         self.restore_system_sound();
+        if let Some(task) = self.queue_task.take() {
+            task.abort();
+        }
+        self.queue.clear();
+        let _ = std::fs::remove_dir_all(&self.upload_dir);
         self.server.stop();
         if let Some(task) = self.relay_task.take() {
             task.abort();
@@ -207,11 +221,24 @@ pub(crate) struct ClientSession {
     /// How the host was reached, for display
     pub(crate) route: String,
     pub(crate) output_device: String,
+    pub(crate) encrypted: bool,
     pub(crate) pipeline: ClientPipeline,
     /// This computer's own volume and mute, on top of the host's settings
     pub(crate) local_volume: f32,
     pub(crate) local_muted: bool,
     pub(crate) stop_player: std_mpsc::Sender<()>,
+    /// Auto-reconnect monitor aborted automatically when the user leaves
+    reconnect_task: Option<JoinHandle<()>>,
+    /// Keeps a ws:// / wss:// loopback relay bridge alive for this session
+    _ws_bridge: Option<syncspeaker_relay::ClientBridge>,
+}
+
+impl Drop for ClientSession {
+    fn drop(&mut self) {
+        if let Some(task) = self.reconnect_task.take() {
+            task.abort();
+        }
+    }
 }
 
 impl ClientSession {
@@ -421,6 +448,7 @@ pub struct AppInfo {
     pub platform: String,
     pub protocol_version: u8,
     pub device_name: String,
+    pub opus_available: bool,
 }
 
 #[tauri::command]
@@ -430,6 +458,7 @@ pub fn get_app_info() -> AppInfo {
         platform: std::env::consts::OS.to_string(),
         protocol_version: proto::PROTOCOL_VERSION,
         device_name: device_name(),
+        opus_available: audio::opus_available(),
     }
 }
 
@@ -479,6 +508,10 @@ pub async fn start_host(
     file_path: Option<String>,
     output_device: Option<String>,
     internet: bool,
+    encrypted: Option<bool>,
+    use_opus: Option<bool>,
+    opus_bitrate_kbps: Option<u32>,
+    relay_url: Option<String>,
 ) -> Result<String, String> {
     let guard = StartGuard::claim()?;
     crate::controls::stop_audition_now();
@@ -516,17 +549,36 @@ pub async fn start_host(
         }
     }
 
-    // With the relay, the code doubles as the relay's public port, so it has
-    // to be settled before anything is advertised under that code.
+    let custom_relay_url = relay_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|u| !u.is_empty())
+        .map(syncspeaker_relay::normalize_relay_url)
+        .transpose()
+        .map_err(|e| format!("{e:#}"))?;
+
+    // With the bore.pub relay, the code doubles as the relay's public port, so
+    // it has to be settled before anything is advertised under that code.
     let relay = Arc::new(Mutex::new(RelayState::Off));
-    let (code, relay_client) = if internet {
+    let (code, relay_client) = if internet && custom_relay_url.is_none() {
         open_relay(custom_code, &relay).await
     } else {
         (custom_code.unwrap_or_else(discovery::generate_code), None)
     };
 
-    let server = Arc::new(StreamServer::new(None, code.clone()).with_host_name(device_name()));
-    server.start().await.map_err(|e| format!("{e:#}"))?;
+    let opus_kbps = if use_opus.unwrap_or(false) && audio::opus_available() {
+        opus_bitrate_kbps.unwrap_or(192).clamp(64, 320)
+    } else {
+        0
+    };
+    let codec = if opus_kbps > 0 { proto::Codec::Opus } else { proto::Codec::PcmF32 };
+    let server = Arc::new(
+        StreamServer::new(None, code.clone())
+            .with_host_name(device_name())
+            .with_encryption(encrypted.unwrap_or(false))
+            .with_codec(codec),
+    );
+    let server_port = server.start().await.map_err(|e| format!("{e:#}"))?.port();
 
     // Open the output by name rather than as "the default": the default is
     // about to be pointed at the capture device.
@@ -541,24 +593,49 @@ pub async fn start_host(
         spawn_player(output_name.clone(), monitor.clone())?
     };
     let (packet_tx, packet_rx) = tokio::sync::mpsc::unbounded_channel();
+    let host_id = uuid::Uuid::new_v4();
+    let mut queue = syncspeaker_engine::SessionQueue::new();
     let (file, capture, stop_capture) = match (&source, &file_path) {
         (Some(source), _) => {
-            let (stats, stop) = spawn_capture(source.clone(), packet_tx)?;
+            let (stats, stop) = spawn_capture(source.clone(), packet_tx.clone())?;
             (None, Some(stats), Some(stop))
         }
         (None, Some(path)) => {
             let delay_ns = proto::PLAYOUT_DELAY_MS * 1_000_000;
-            let player = FilePlayer::start(std::path::Path::new(path), packet_tx, delay_ns, true)
+            let info = audio::audio_file_info(std::path::Path::new(path)).map_err(|e| format!("{e:#}"))?;
+            let title = std::path::Path::new(&info.name)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .map(str::to_string)
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| info.name.clone());
+            queue.add(
+                std::path::PathBuf::from(path),
+                title,
+                info.name,
+                info.duration_ms,
+                device_name(),
+                host_id,
+                "host",
+                false,
+            );
+            let player = FilePlayer::start(std::path::Path::new(path), packet_tx.clone(), delay_ns, true)
                 .map_err(|e| format!("{e:#}"))?;
             (Some(player), None, None)
         }
         (None, None) => unreachable!("either a file or a capture source"),
     };
+    let upload_dir = std::env::temp_dir().join("syncspeaker-queue").join(host_id.to_string());
+    let queue_task = Some(crate::queue::spawn_queue_pump(
+        server.subscribe_client_messages(),
+        upload_dir.clone(),
+    ));
     let pipeline = HostPipeline::start(
         server.clone(),
         packet_rx,
         (!original_stays_audible).then(|| monitor.buffer()),
     );
+    pipeline.set_opus_bitrate_kbps(opus_kbps);
     let mixer = SpeakerMixer::start(server.clone());
 
     // Make the session findable by its code on the local network.
@@ -583,19 +660,38 @@ pub async fn start_host(
         }
     };
 
-    let relay_task = relay_client.map(|client| {
+    let relay_task = if let Some(url) = custom_relay_url {
         let relay = relay.clone();
-        tokio::spawn(async move {
-            let reason = match client.listen().await {
-                Ok(()) => "The relay closed the connection.".to_string(),
+        let code = code.clone();
+        *relay.lock().unwrap_or_else(|e| e.into_inner()) = RelayState::Connecting;
+        Some(tokio::spawn(async move {
+            let relay_active = relay.clone();
+            let res = syncspeaker_relay::run_host_bridge(&url, &code, server_port, move || {
+                *relay_active.lock().unwrap_or_else(|e| e.into_inner()) = RelayState::Active;
+            })
+            .await;
+            let reason = match res {
+                Ok(()) => "The WSS relay closed the connection.".to_string(),
                 Err(e) => format!("{e:#}"),
             };
             *relay.lock().unwrap_or_else(|e| e.into_inner()) = RelayState::Failed { reason };
+        }))
+    } else {
+        relay_client.map(|client| {
+            let relay = relay.clone();
+            tokio::spawn(async move {
+                let reason = match client.listen().await {
+                    Ok(()) => "The relay closed the connection.".to_string(),
+                    Err(e) => format!("{e:#}"),
+                };
+                *relay.lock().unwrap_or_else(|e| e.into_inner()) = RelayState::Failed { reason };
+            })
         })
-    });
+    };
 
     tracing::info!("Hosting session {}", code);
     guard.commit(Session::Host(HostSession {
+        host_id,
         code: code.clone(),
         server,
         advertiser,
@@ -613,6 +709,10 @@ pub async fn start_host(
             (None, None) => String::new(),
         },
         file,
+        packet_tx,
+        queue,
+        upload_dir,
+        queue_task,
         mixer,
         monitor,
         can_route_system_sound: audio::can_set_system_output_device()
@@ -693,33 +793,169 @@ async fn open_relay(
 /// `input` is what the user typed: the session code, or `CODE@ADDRESS` to
 /// skip discovery.
 #[tauri::command]
-pub async fn join_session(input: String, output_device: Option<String>) -> Result<String, String> {
+pub async fn join_session(
+    input: String,
+    output_device: Option<String>,
+    relay_url: Option<String>,
+) -> Result<String, String> {
     let target = discovery::parse_join_input(&input)?;
+    let custom_relay = relay_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|u| !u.is_empty())
+        .map(syncspeaker_relay::normalize_relay_url)
+        .transpose()
+        .map_err(|e| format!("{e:#}"))?;
     let guard = StartGuard::claim()?;
     crate::controls::stop_audition_now();
 
     let client = Arc::new(StreamClient::new(device_name()));
-    let joined = reach_host(&client, &target).await?;
+    let (joined, ws_bridge) = match reach_host(&client, &target).await {
+        Ok(joined) => (joined, None),
+        Err(lan_err) => {
+            if let Some(url) = &custom_relay {
+                match syncspeaker_relay::open_client_bridge(url, target.code()).await {
+                    Ok(bridge) => match client.connect("127.0.0.1", bridge.local_port, target.code()).await {
+                        Ok(connection) => (
+                            Joined {
+                                host_name: host_name_of(&connection, "Remote host"),
+                                connection,
+                                route: format!("WSS relay ({url})"),
+                            },
+                            Some(bridge),
+                        ),
+                        Err(e) => return Err(format!("{lan_err} (WSS relay failed: {})", explain(&e, target.code()))),
+                    },
+                    Err(e) => return Err(format!("{lan_err} (WSS relay unreachable: {e:#})")),
+                }
+            } else {
+                return Err(lan_err);
+            }
+        }
+    };
 
     let output_name = output_device.clone().or_else(audio::default_output_device_name);
     let player = audio::PlayerHandle::new();
     let stop_player = spawn_player(output_device, player.clone())?;
+    let encrypted = joined.connection.encrypted;
     let pipeline = ClientPipeline::start(joined.connection, player, LocalClock::system());
 
-    tracing::info!("Joined session {} via {}", target.code(), joined.route);
+    tracing::info!("Joined session {} via {} (encrypted={})", target.code(), joined.route, encrypted);
     let summary = format!("Joined {} ({})", joined.host_name, joined.route);
+    let reconnect_task = Some(spawn_auto_reconnect(target.clone(), client.clone(), custom_relay));
     guard.commit(Session::Client(ClientSession {
         code: target.code().to_string(),
         host_name: joined.host_name,
         route: joined.route,
         output_device: output_name.unwrap_or_else(|| "System default".into()),
+        encrypted,
         pipeline,
         local_volume: 1.0,
         local_muted: false,
         stop_player,
+        reconnect_task,
+        _ws_bridge: ws_bridge,
     }));
 
     Ok(summary)
+}
+
+/// Watch the active client connection and reconnect with exponential backoff
+/// if the host restarts or Wi-Fi drops unexpectedly. Stops immediately if the
+/// user leaves the session or if the host explicitly removed this speaker.
+fn spawn_auto_reconnect(
+    target: discovery::JoinTarget,
+    stream_client: Arc<StreamClient>,
+    relay_url: Option<String>,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut attempt = 0u32;
+        const MAX_ATTEMPTS: u32 = 12;
+        loop {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            let state = {
+                let guard = lock_session();
+                match &*guard {
+                    Session::Client(c) if c.code == target.code() => {
+                        let snap = c.pipeline.snapshot();
+                        if snap.connected {
+                            attempt = 0;
+                            continue;
+                        }
+                        if snap.ended_reason.is_some() {
+                            return; // Removed by host: do not reconnect.
+                        }
+                        Some((c.local_volume, c.local_muted, c.pipeline.snapshot().trim_ms, c.pipeline.player().clone()))
+                    }
+                    _ => return, // User stopped or switched sessions.
+                }
+            };
+            let Some((local_volume, local_muted, trim_ms, player)) = state else {
+                return;
+            };
+            if attempt >= MAX_ATTEMPTS {
+                tracing::warn!("Giving up auto-reconnect to session {} after {MAX_ATTEMPTS} attempts", target.code());
+                return;
+            }
+            let backoff_s = (1u64 << attempt.min(4)).min(15);
+            attempt += 1;
+            tracing::info!("Reconnecting to session {} (attempt {attempt}/{MAX_ATTEMPTS}) in {backoff_s}s...", target.code());
+            tokio::time::sleep(Duration::from_secs(backoff_s)).await;
+
+            // Abort if session changed while waiting.
+            {
+                let guard = lock_session();
+                match &*guard {
+                    Session::Client(c) if c.code == target.code() && !c.pipeline.is_connected() => {}
+                    _ => return,
+                }
+            }
+
+            let reconnected = match reach_host(&stream_client, &target).await {
+                Ok(joined) => Some((joined, None)),
+                Err(_) => match &relay_url {
+                    Some(url) => match syncspeaker_relay::open_client_bridge(url, target.code()).await {
+                        Ok(bridge) => stream_client
+                            .connect("127.0.0.1", bridge.local_port, target.code())
+                            .await
+                            .ok()
+                            .map(|connection| {
+                                (
+                                    Joined {
+                                        host_name: host_name_of(&connection, "Remote host"),
+                                        connection,
+                                        route: format!("WSS relay ({url})"),
+                                    },
+                                    Some(bridge),
+                                )
+                            }),
+                        Err(_) => None,
+                    },
+                    None => None,
+                },
+            };
+            if let Some((joined, ws_bridge)) = reconnected {
+                let mut guard = lock_session();
+                if let Session::Client(c) = &mut *guard {
+                    if c.code == target.code() && !c.pipeline.is_connected() {
+                        let encrypted = joined.connection.encrypted;
+                        let new_pipeline = ClientPipeline::start(joined.connection, player, LocalClock::system());
+                        new_pipeline.set_trim_ms(trim_ms);
+                        c.pipeline = new_pipeline;
+                        c.host_name = joined.host_name;
+                        c.route = format!("reconnected via {}", joined.route);
+                        c.encrypted = encrypted;
+                        c._ws_bridge = ws_bridge;
+                        c.local_volume = local_volume;
+                        c.local_muted = local_muted;
+                        c.apply_local_volume();
+                        attempt = 0;
+                        tracing::info!("Auto-reconnected to session {}", target.code());
+                    }
+                }
+            }
+        }
+    })
 }
 
 struct Joined {
@@ -801,6 +1037,10 @@ struct SearchNotes {
     unreachable_host: Option<String>,
     /// The local network search itself failed
     discovery_failed: Option<String>,
+    /// Number of private LAN addresses probed when mDNS got no answer
+    scanned_targets: usize,
+    /// Why the internet relay fallback failed (e.g. campus firewall blocking high ports)
+    relay_error: Option<String>,
 }
 
 /// Find the host for `code` and join it: same network first, then the relay.
@@ -833,7 +1073,9 @@ async fn search_by_code(
     //    look: try this code at the nearest addresses on the local network.
     //    Not needed when the host has already answered: we know where it is.
     if !discovered {
-        if let Some(joined) = scan_local_network(client, code, (lookup.scan_targets)()).await {
+        let targets = (lookup.scan_targets)();
+        notes.scanned_targets = targets.len();
+        if let Some(joined) = scan_local_network(client, code, targets).await {
             return Ok(joined);
         }
     }
@@ -858,7 +1100,9 @@ async fn search_by_code(
                     route: "internet relay".into(),
                 })
             }
-            Err(e) if e.should_try_next_address() => {}
+            Err(e) if e.should_try_next_address() => {
+                notes.relay_error = Some(e.to_string());
+            }
             Err(e) => return Err(explain(&e, code)),
         }
     }
@@ -895,25 +1139,35 @@ fn not_found_message(code: &str, notes: &SearchNotes) -> String {
         );
     }
 
-    let search_failed = notes
-        .discovery_failed
-        .as_ref()
-        .map(|e| format!(" (The local network search itself failed: {e}.)"))
-        .unwrap_or_default();
+    let mut details = Vec::new();
+    if let Some(err) = &notes.discovery_failed {
+        details.push(format!("mDNS failed: {err}"));
+    }
+    if notes.scanned_targets > 0 {
+        details.push(format!("scanned {} local LAN address(es)", notes.scanned_targets));
+    }
+    if let Some(err) = &notes.relay_error {
+        details.push(format!("relay unreachable: {err}"));
+    }
+    let summary = if details.is_empty() {
+        String::new()
+    } else {
+        format!(" [{}]", details.join("; "))
+    };
 
     if let Some(typed) = &notes.typed_address {
         return format!(
-            "{}, and no session with code {code} was found on this network either.{search_failed} The host's \
+            "{}, and no session with code {code} was found on this network either.{summary} The host's \
              address changes when it joins another network: check the address the host shows now, or type just \
-             the code. Also check that the host is still hosting. {RELAY_ADVICE}",
+             the code. On campus/office Wi-Fi with client isolation, try a personal hotspot or enable the internet relay. {RELAY_ADVICE}",
             capitalized(typed)
         );
     }
 
     format!(
-        "No session with code {code} was found.{search_failed} Check that the other computer is hosting and shows \
-         this code, that both computers are on the same network, and that the host's firewall lets SyncSpeaker \
-         accept incoming connections. {RELAY_ADVICE}"
+        "No session with code {code} was found.{summary} Check that the host is running, both devices are on the same \
+         network, and firewalls allow SyncSpeaker. On college/hostel Wi-Fi that blocks peer-to-peer traffic or high ports, \
+         try typing CODE@HOST_IP, switching to a phone hotspot, or enabling the internet relay. {RELAY_ADVICE}"
     )
 }
 
@@ -1098,6 +1352,8 @@ pub struct HostStatus {
     pub monitor_delay_ms: f32,
     /// Levels of what is being sent, after the master gain
     pub audio: HostAudioStats,
+    pub encrypted: bool,
+    pub codec: &'static str,
     pub uptime_secs: u64,
 }
 
@@ -1107,6 +1363,7 @@ pub struct ClientStatus {
     pub host_name: String,
     pub route: String,
     pub output_device: String,
+    pub encrypted: bool,
     /// This computer's own volume (0.0 to 1.0) and mute
     pub local_volume: f32,
     pub local_muted: bool,
@@ -1166,6 +1423,8 @@ pub fn get_status() -> AppStatus {
                     gain_db: host.gain_db,
                     monitor_delay_ms: host.pipeline.monitor_delay_ms(),
                     audio: host.pipeline.stats(),
+                    encrypted: host.server.is_encrypted(),
+                    codec: if host.server.codec() == proto::Codec::Opus { "opus" } else { "pcm" },
                     uptime_secs: now.saturating_sub(host.started_ns) / 1_000_000_000,
                 }),
                 client: None,
@@ -1179,6 +1438,7 @@ pub fn get_status() -> AppStatus {
                 host_name: client.host_name.clone(),
                 route: client.route.clone(),
                 output_device: client.output_device.clone(),
+                encrypted: client.encrypted,
                 local_volume: client.local_volume,
                 local_muted: client.local_muted,
                 sync: client.pipeline.snapshot(),
@@ -1483,7 +1743,7 @@ mod tests {
             return;
         };
 
-        let code = start_host(None, Some(input.clone()), None, None, false)
+        let code = start_host(None, Some(input.clone()), None, None, false, None, None, None, None)
             .await
             .expect("hosting starts");
         assert_eq!(discovery::normalize_code(&code).as_deref(), Some(code.as_str()));
@@ -1497,7 +1757,7 @@ mod tests {
         assert!(host.speakers.is_empty());
 
         // A second session cannot be started on top of the first.
-        let again = start_host(None, Some(input.clone()), None, None, false).await;
+        let again = start_host(None, Some(input.clone()), None, None, false, None, None, None, None).await;
         assert!(again.unwrap_err().contains("already hosting"));
 
         // "The other computer": find the session by its code and join it.
@@ -1603,7 +1863,7 @@ mod tests {
         // Not hosting: nothing to route.
         assert!(route_system_sound().is_err());
 
-        start_host(None, Some(loopback.clone()), None, None, false).await.expect("hosting starts");
+        start_host(None, Some(loopback.clone()), None, None, false, None, None, None, None).await.expect("hosting starts");
         let host = get_status().host.unwrap();
         assert!(host.can_route_system_sound);
         assert_eq!(host.system_output.as_deref(), Some(original.as_str()));
@@ -1634,7 +1894,7 @@ mod tests {
         assert_eq!(audio::default_output_device_name().as_deref(), Some(original.as_str()));
 
         // So does the app closing while shared.
-        start_host(None, Some(loopback.clone()), None, None, false).await.expect("hosting starts again");
+        start_host(None, Some(loopback.clone()), None, None, false, None, None, None, None).await.expect("hosting starts again");
         route_system_sound().expect("switches the output");
         shutdown();
         assert_eq!(get_status().mode, "idle");
@@ -1657,7 +1917,7 @@ mod tests {
             return;
         };
 
-        let code = start_host(None, Some(input), None, None, true).await.expect("hosting starts");
+        let code = start_host(None, Some(input), None, None, true, None, None, None, None).await.expect("hosting starts");
         let relay = get_status().host.unwrap().relay;
         assert!(matches!(relay, RelayState::Active), "relay not active: {relay:?}");
 
@@ -1701,7 +1961,7 @@ mod tests {
         assert!(find(&code, 2).await.is_none(), "this test needs an unadvertised host");
 
         let started = std::time::Instant::now();
-        let summary = join_session(code.clone(), None).await.expect("joins with the code alone");
+        let summary = join_session(code.clone(), None, None).await.expect("joins with the code alone");
         let took = started.elapsed();
 
         assert!(summary.contains("Quiet Host"), "{summary}");
@@ -1716,7 +1976,7 @@ mod tests {
 
         // A code nobody is hosting is still reported as not found.
         let nobody = if code == "11111" { "22222" } else { "11111" };
-        let error = join_session(format!("{nobody}@127.0.0.1"), None).await.unwrap_err();
+        let error = join_session(format!("{nobody}@127.0.0.1"), None, None).await.unwrap_err();
         assert!(error.contains("did not accept code"), "{error}");
         assert_eq!(get_status().mode, "idle");
     }
@@ -1758,12 +2018,12 @@ mod tests {
 
         // A wrong code typed with the right address is refused, and the app stays idle.
         let wrong = if code == "11111" { "22222" } else { "11111" };
-        let refused = join_session(format!("{wrong}@127.0.0.1:{port}"), None).await;
+        let refused = join_session(format!("{wrong}@127.0.0.1:{port}"), None, None).await;
         assert!(refused.unwrap_err().contains("did not accept code"));
         assert_eq!(get_status().mode, "idle");
 
         // The code alone is enough to find the host and join.
-        let summary = join_session(code.clone(), None).await.expect("joins by code");
+        let summary = join_session(code.clone(), None, None).await.expect("joins by code");
         assert!(summary.contains("Other Computer"), "{summary}");
         assert!(summary.contains("local network"), "{summary}");
         assert_eq!(server.clients().len(), 1);

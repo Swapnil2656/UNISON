@@ -15,6 +15,7 @@ export interface AppInfo {
   platform: string;
   protocol_version: number;
   device_name: string;
+  opus_available: boolean;
 }
 
 export interface SoundSource {
@@ -32,10 +33,62 @@ export interface AudioDevices {
   default_output: string | null;
 }
 
+export type DeviceTransport = "built_in" | "bluetooth" | "usb" | "air_play" | "hdmi" | "virtual" | "other";
+
 export interface OutputDeviceInfo {
   id: string;
   name: string;
   is_default: boolean;
+  transport: DeviceTransport;
+  is_bluetooth: boolean;
+  suggested_delay_ms: number | null;
+}
+
+export interface QueueItem {
+  id: string;
+  title: string;
+  file_name: string;
+  duration_ms: number;
+  added_by: string;
+  added_by_id: string;
+  source: string;
+}
+
+export interface QueueSnapshot {
+  items: QueueItem[];
+  current_id: string | null;
+}
+
+export type QueueCommand =
+  | { action: "next" }
+  | { action: "prev" }
+  | { action: "jump"; id: string }
+  | { action: "clear" };
+
+export interface MusicAppState {
+  app_name: string;
+  running: boolean;
+  playing: boolean;
+  title: string | null;
+  artist: string | null;
+  album: string | null;
+  duration_ms: number | null;
+  position_ms: number | null;
+}
+
+export interface EqSettings {
+  low_db: number;
+  mid_db: number;
+  high_db: number;
+  limiter_enabled: boolean;
+}
+
+export interface AcousticAlignResult {
+  client_id: string;
+  delay_ms: number;
+  confidence: number;
+  applied: boolean;
+  message: string;
 }
 
 export type RelayState =
@@ -83,6 +136,8 @@ export interface HostStatus {
   gain_db: number;
   monitor_delay_ms: number;
   audio: HostAudioStats;
+  encrypted: boolean;
+  codec: "opus" | "pcm";
   uptime_secs: number;
 }
 
@@ -102,6 +157,7 @@ export interface ClientStatus {
   host_name: string;
   route: string;
   output_device: string;
+  encrypted: boolean;
   local_volume: number;
   local_muted: boolean;
   connected: boolean;
@@ -216,19 +272,26 @@ export interface HostOptions {
   code: string | null;
   /** A sound source id from `listAudioDevices`; ignored when `filePath` is set */
   inputDevice: string | null;
-  /** Share a WAV file instead of the computer's sound */
+  /** Share an audio file (WAV, MP3, FLAC, OGG, M4A, AAC) instead of the computer's sound */
   filePath: string | null;
   outputDevice: string | null;
   /** Also reachable from other networks through the public relay */
   internet: boolean;
+  /** Encrypt post-handshake audio & controls (X25519 + ChaCha20-Poly1305) */
+  encrypted?: boolean;
+  /** Compress audio with Opus for low Wi-Fi / relay bandwidth */
+  useOpus?: boolean;
+  opusBitrateKbps?: number;
+  /** Optional custom WebSocket relay (wss://relay.example.com) for strict firewalls */
+  relayUrl?: string | null;
 }
 
 /** Start hosting. Resolves to the session code. */
 export const startHost = (options: HostOptions) => invoke<string>("start_host", { ...options });
 
 /** Join with a session code, or CODE@ADDRESS */
-export const joinSession = (input: string, outputDevice: string | null) =>
-  invoke<string>("join_session", { input, outputDevice });
+export const joinSession = (input: string, outputDevice: string | null, relayUrl?: string | null) =>
+  invoke<string>("join_session", { input, outputDevice, relayUrl: relayUrl || null });
 
 /** Stop hosting or leave the session */
 export const stopSession = () => invoke<void>("stop_session");
@@ -286,6 +349,26 @@ export const onClientTelemetry = (handler: (t: ClientTelemetry) => void) =>
   listen<ClientTelemetry>("client_telemetry", (e) => handler(e.payload));
 export const onLanHost = (handler: (host: DiscoveredHostInfo) => void) =>
   listen<DiscoveredHostInfo>("lan_host", (e) => handler(e.payload));
+export const onQueue = (handler: (queue: QueueSnapshot) => void) =>
+  listen<QueueSnapshot>("queue", (e) => handler(e.payload));
+
+// ── Collaborative queue & music apps ─────────────────────────────────────
+
+export const getQueue = () => invoke<QueueSnapshot>("get_queue");
+export const queueAddFile = (filePath: string) => invoke<QueueSnapshot>("queue_add_file", { filePath });
+export const queueRemove = (id: string) => invoke<void>("queue_remove", { id });
+export const queueMove = (fromIndex: number, toIndex: number) =>
+  invoke<void>("queue_move", { fromIndex, toIndex });
+export const queueAction = (action: QueueCommand) => invoke<void>("queue_action", { action });
+
+export const getMusicAppsState = () => invoke<MusicAppState[]>("get_music_apps_state");
+export const controlMusicApp = (appName: string, action: "play_pause" | "next" | "prev") =>
+  invoke<void>("control_music_app", { appName, action });
+
+export const getEqSettings = () => invoke<EqSettings>("get_eq_settings");
+export const setEqSettings = (settings: EqSettings) => invoke<EqSettings>("set_eq_settings", { settings });
+export const acousticAlignSpeaker = (clientId: string) =>
+  invoke<AcousticAlignResult>("acoustic_align_speaker", { clientId });
 
 // ── Window, files, clipboard ─────────────────────────────────────────────
 
@@ -293,12 +376,12 @@ export const minimizeWindow = () => getCurrentWindow().minimize();
 export const toggleMaximizeWindow = () => getCurrentWindow().toggleMaximize();
 export const closeWindow = () => getCurrentWindow().close();
 
-/** Ask the user for a WAV file. Resolves to its path, or null if cancelled. */
+/** Ask the user for an audio file. Resolves to its path, or null if cancelled. */
 export async function pickAudioFile(): Promise<string | null> {
   const selected = await openDialog({
     multiple: false,
     directory: false,
-    filters: [{ name: "WAV audio", extensions: ["wav", "wave"] }],
+    filters: [{ name: "Audio files", extensions: ["wav", "wave", "mp3", "flac", "ogg", "m4a", "aac"] }],
   });
   return typeof selected === "string" ? selected : null;
 }

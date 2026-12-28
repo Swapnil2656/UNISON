@@ -6,6 +6,7 @@ import {
   FileAudio,
   Globe,
   Laptop,
+  Lock,
   Play,
   Radio,
   RefreshCw,
@@ -79,7 +80,7 @@ export const IdleModeSelector: React.FC = () => {
               Turn every computer into one synchronized speaker.
             </h1>
             <p className="text-[13.5px] text-white/65 leading-relaxed">
-              Share your Mac&apos;s audio or a lossless WAV file with sub-millisecond clock alignment over Wi-Fi.
+              Share this computer&apos;s audio or an audio file with sub-millisecond clock alignment over Wi-Fi.
               Microphones are never accessed.
             </p>
           </div>
@@ -136,7 +137,7 @@ export const IdleModeSelector: React.FC = () => {
                   }`}
                 >
                   {tab === "sound" ? <Laptop className="w-3.5 h-3.5" /> : <FileAudio className="w-3.5 h-3.5" />}
-                  {tab === "sound" ? "System Audio" : "WAV File"}
+                  {tab === "sound" ? "System Audio" : "Audio File"}
                 </button>
               );
             })}
@@ -169,10 +170,14 @@ export const IdleModeSelector: React.FC = () => {
                         : "Captures everything this Mac plays. Local audio is automatically muted while you hear the synced stream."}
                   </p>
                 </div>
+              ) : s.devices === null ? (
+                <div className="lg-card rounded-2xl p-3.5 text-[12.5px] text-white/55 leading-relaxed">
+                  Detecting audio sources…
+                </div>
               ) : (
                 <div className="lg-tint-amber rounded-2xl p-3.5 text-[12.5px] text-amber-50 leading-relaxed">
                   SyncSpeaker never records the microphone. To share system audio, {loopbackHelp(s.appInfo?.platform)}.
-                  You can still broadcast a WAV file right away.
+                  You can still broadcast an audio file right away.
                 </div>
               )}
             </div>
@@ -187,7 +192,7 @@ export const IdleModeSelector: React.FC = () => {
                   <Upload className="w-5 h-5" />
                 </div>
                 <div>
-                  <div className="text-[13.5px] font-medium text-white/95">Drop a WAV file here, or browse</div>
+                  <div className="text-[13.5px] font-medium text-white/95">Drop an audio file here, or browse</div>
                   <div className="text-[11.5px] text-white/50 mt-0.5">Any sample rate · 8–32 bit or float · Mono / Stereo</div>
                 </div>
               </button>
@@ -275,6 +280,73 @@ export const IdleModeSelector: React.FC = () => {
                   />
                 </div>
 
+                <div className="flex flex-col gap-2 pt-1">
+                  <div className="flex items-start justify-between gap-3">
+                    <div className="flex flex-col gap-0.5">
+                      <label htmlFor="use-opus" className="text-[12.5px] font-medium text-white/92 flex items-center gap-1.5 cursor-pointer">
+                        <Wifi className="w-3.5 h-3.5 text-indigo-300" />
+                        Opus compression
+                      </label>
+                      <span className="text-[11px] text-white/50 leading-snug">
+                        {s.appInfo?.opus_available
+                          ? "Cuts Wi-Fi & relay bandwidth by ~15× (vs raw 48 kHz PCM)."
+                          : "Unavailable in this build (libopus not linked)."}
+                      </span>
+                    </div>
+                    <GlassSwitch
+                      id="use-opus"
+                      checked={Boolean(s.appInfo?.opus_available && s.useOpus)}
+                      onChange={(v) => s.set({ useOpus: v })}
+                    />
+                  </div>
+                  {s.appInfo?.opus_available && s.useOpus && (
+                    <div className="flex items-center gap-1.5 pl-5">
+                      {[128, 192, 256].map((kbps) => (
+                        <button
+                          key={kbps}
+                          type="button"
+                          onClick={() => s.set({ opusBitrateKbps: kbps })}
+                          className={`h-6 px-2.5 rounded-full text-[10.5px] font-mono font-semibold transition-all ${
+                            s.opusBitrateKbps === kbps ? "lg-active-pill text-white" : "lg-btn text-white/65"
+                          }`}
+                        >
+                          {kbps} kbps
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </div>
+
+                <div className="flex items-start justify-between gap-3 pt-1">
+                  <div className="flex flex-col gap-0.5">
+                    <label htmlFor="encrypt-session" className="text-[12.5px] font-medium text-white/92 flex items-center gap-1.5 cursor-pointer">
+                      <Lock className="w-3.5 h-3.5 text-emerald-300" />
+                      Encrypt session audio
+                    </label>
+                    <span className="text-[11px] text-white/50 leading-snug">
+                      X25519 + ChaCha20-Poly1305 authenticated encryption for audio &amp; controls.
+                    </span>
+                  </div>
+                  <GlassSwitch id="encrypt-session" checked={s.encrypted} onChange={(v) => s.set({ encrypted: v })} />
+                </div>
+
+                <div className="flex flex-col gap-1.5 pt-1">
+                  <label htmlFor="wss-relay-url" className="text-[11px] font-medium text-white/58 pl-1">
+                    Custom WSS relay URL (optional — port 443 for strict Wi-Fi)
+                  </label>
+                  <input
+                    id="wss-relay-url"
+                    type="text"
+                    placeholder="wss://relay.yourdomain.com"
+                    value={s.relayUrl}
+                    onChange={(e) => s.set({ relayUrl: e.target.value })}
+                    className="lg-input w-full h-9 rounded-full px-3.5 text-[12px] font-mono placeholder:font-sans placeholder:text-white/35"
+                  />
+                  <span className="text-[10.5px] text-white/42 pl-1 leading-snug">
+                    Uses outbound HTTPS/443 (bypasses campus blocks on bore.pub ports). Self-host with <code className="font-mono text-white/65">crates/relay</code>.
+                  </span>
+                </div>
+
                 <div className="flex items-start justify-between gap-3 pt-1">
                   <div className="flex flex-col gap-0.5">
                     <label htmlFor="internet-relay" className="text-[12.5px] font-medium text-white/92 flex items-center gap-1.5 cursor-pointer">
@@ -282,7 +354,7 @@ export const IdleModeSelector: React.FC = () => {
                       Allow remote networks (relay)
                     </label>
                     <span className="text-[11px] text-white/50 leading-snug">
-                      Routes via bore.pub (unencrypted). Keep off on the same Wi-Fi.
+                      Routes via bore.pub. Turn on encryption above when using remote networks.
                     </span>
                   </div>
                   <GlassSwitch id="internet-relay" checked={s.internet} onChange={(v) => s.set({ internet: v })} />
@@ -358,6 +430,20 @@ export const IdleModeSelector: React.FC = () => {
             </select>
           </div>
 
+          <div className="flex flex-col gap-1.5">
+            <label htmlFor="join-relay-url" className="text-[11px] font-medium text-white/58 pl-1">
+              WSS relay URL (optional — for campus/hostel Wi-Fi)
+            </label>
+            <input
+              id="join-relay-url"
+              type="text"
+              placeholder="wss://relay.yourdomain.com"
+              value={s.relayUrl}
+              onChange={(e) => s.set({ relayUrl: e.target.value })}
+              className="lg-input w-full h-9 rounded-full px-3.5 text-[12px] font-mono placeholder:font-sans placeholder:text-white/35"
+            />
+          </div>
+
           <button
             type="button"
             onClick={() => s.join()}
@@ -421,19 +507,6 @@ export const IdleModeSelector: React.FC = () => {
             </div>
           </div>
         </section>
-      </div>
-
-      {/* Device Info Glass Capsule */}
-      <div className="lg-card rounded-full px-5 py-2.5 flex flex-wrap items-center justify-between gap-3 text-[11.5px] text-white/58">
-        <div className="flex items-center gap-2.5 min-w-0">
-          <span className="w-1.5 h-1.5 rounded-full bg-cyan-300 shrink-0" />
-          <span className="text-white/90 font-medium truncate">{s.appInfo?.device_name ?? "—"}</span>
-          <span className="text-white/25">·</span>
-          <span className="font-mono text-[11px] selectable truncate">{s.localAddresses.join(", ") || "No network"}</span>
-        </div>
-        <div className="font-mono text-[11px] text-white/50 tabular shrink-0">
-          TCP 4953 · Protocol v{s.appInfo?.protocol_version ?? "—"}
-        </div>
       </div>
     </div>
   );

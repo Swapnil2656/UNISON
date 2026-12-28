@@ -2,15 +2,14 @@ import React, { useEffect, useRef } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import * as api from "./lib/api";
 import { useAppStore } from "./store/useAppStore";
-import { Header } from "./components/Header";
 import { Sidebar } from "./components/Sidebar";
-import { Footer } from "./components/Footer";
 import { NoticeBanner } from "./components/NoticeBanner";
 import { ConfirmModal } from "./components/ConfirmModal";
 import { IdleModeSelector } from "./components/IdleModeSelector";
 import { HostCommandCenter } from "./components/HostCommandCenter";
 import { ClientReceiverStation } from "./components/ClientReceiverStation";
 import { PrecisionAudioMatrix } from "./components/PrecisionAudioMatrix";
+import { QueueView } from "./components/QueueView";
 import { TelemetryView } from "./components/TelemetryView";
 
 const LiquidBackdrop: React.FC = () => {
@@ -139,15 +138,24 @@ export const App: React.FC = () => {
       // Ignore outside Tauri runtime
     }
 
-    // WAV files dropped anywhere on the window
+    // Supported audio files dropped anywhere on the window
     let unlistenDrop: (() => void) | undefined;
     api
       .onFileDrop((paths) => {
-        const wav = paths.find((p) => /\.wave?$/i.test(p));
+        const audio = paths.find((p) => /\.(wave?|mp3|flac|ogg|m4a|aac)$/i.test(p));
         const state = useAppStore.getState();
-        if (state.status?.mode !== "idle") return;
-        if (wav) state.useFile(wav);
-        else state.setNotice({ kind: "error", text: "SyncSpeaker plays WAV files. Please drop a .wav file." });
+        if (!audio) {
+          state.setNotice({
+            kind: "error",
+            text: "Please drop a supported audio file (WAV, MP3, FLAC, OGG, M4A, or AAC).",
+          });
+          return;
+        }
+        if (state.status?.mode === "idle") {
+          state.useFile(audio);
+        } else if (state.status?.mode === "host" || state.status?.mode === "client") {
+          state.addToQueue(audio);
+        }
       })
       .then((u) => (unlistenDrop = u))
       .catch(() => {});
@@ -176,6 +184,9 @@ export const App: React.FC = () => {
           state.setView("matrix");
         } else if (e.key === "3" && (state.status?.mode === "host" || state.status?.mode === "client")) {
           e.preventDefault();
+          state.setView("queue");
+        } else if (e.key === "4" && (state.status?.mode === "host" || state.status?.mode === "client")) {
+          e.preventDefault();
           state.setView("telemetry");
         }
       }
@@ -190,6 +201,7 @@ export const App: React.FC = () => {
 
   const screen = () => {
     if (view === "matrix") return <PrecisionAudioMatrix />;
+    if (view === "queue") return <div className="px-6 py-4"><QueueView /></div>;
     if (view === "telemetry") return <TelemetryView />;
     if (mode === "host") return <HostCommandCenter />;
     if (mode === "client") return <ClientReceiverStation />;
@@ -200,11 +212,11 @@ export const App: React.FC = () => {
     <div className="relative h-full w-full overflow-hidden text-white/95">
       <LiquidBackdrop />
 
-      {/* Top drag band spanning window above floating pills */}
-      <div data-tauri-drag-region className="fixed top-0 left-0 right-0 h-3 z-20" />
+      {/* Top drag band spanning window */}
+      <div data-tauri-drag-region className="fixed top-0 left-0 right-0 h-5 z-20" />
 
-      {/* Full-height scrollable content layer passing UNDER floating glass chrome */}
-      <main className="fixed inset-0 left-[248px] z-10 overflow-y-auto pt-[72px] pb-[58px]">
+      {/* Full-height scrollable content layer */}
+      <main className="fixed inset-0 left-[248px] z-10 overflow-y-auto pt-4 pb-5">
         <NoticeBanner />
         <div key={`${view}-${mode}`} className="animate-view-in min-h-full">
           {screen()}
@@ -212,8 +224,6 @@ export const App: React.FC = () => {
       </main>
 
       <Sidebar />
-      <Header />
-      <Footer />
       <ConfirmModal />
     </div>
   );

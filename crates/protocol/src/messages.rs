@@ -15,6 +15,7 @@ pub enum MessageType {
     SyncResponse = 0x04,
     StreamInfo = 0x10,
     AudioData = 0x11,
+    AudioOpus = 0x12,
     Play = 0x20,
     Pause = 0x21,
     Stop = 0x22,
@@ -25,6 +26,16 @@ pub enum MessageType {
     SpeakerReport = 0x27,
     Heartbeat = 0x30,
     Disconnect = 0x31,
+    QueueState = 0x40,
+    QueueRemove = 0x41,
+    QueueMove = 0x42,
+    QueueAction = 0x43,
+    TrackUploadStart = 0x44,
+    TrackUploadChunk = 0x45,
+    TrackUploadEnd = 0x46,
+    TrackUploadError = 0x47,
+    KeyExchange = 0x50,
+    EncryptedFrame = 0x51,
     Error = 0xFF,
 }
 
@@ -37,6 +48,7 @@ impl MessageType {
             0x04 => Some(Self::SyncResponse),
             0x10 => Some(Self::StreamInfo),
             0x11 => Some(Self::AudioData),
+            0x12 => Some(Self::AudioOpus),
             0x20 => Some(Self::Play),
             0x21 => Some(Self::Pause),
             0x22 => Some(Self::Stop),
@@ -47,6 +59,16 @@ impl MessageType {
             0x27 => Some(Self::SpeakerReport),
             0x30 => Some(Self::Heartbeat),
             0x31 => Some(Self::Disconnect),
+            0x40 => Some(Self::QueueState),
+            0x41 => Some(Self::QueueRemove),
+            0x42 => Some(Self::QueueMove),
+            0x43 => Some(Self::QueueAction),
+            0x44 => Some(Self::TrackUploadStart),
+            0x45 => Some(Self::TrackUploadChunk),
+            0x46 => Some(Self::TrackUploadEnd),
+            0x47 => Some(Self::TrackUploadError),
+            0x50 => Some(Self::KeyExchange),
+            0x51 => Some(Self::EncryptedFrame),
             0xFF => Some(Self::Error),
             _ => None,
         }
@@ -60,6 +82,8 @@ pub enum Platform {
     MacOS = 0x01,
     Windows = 0x02,
     Linux = 0x03,
+    IOS = 0x04,
+    Android = 0x05,
 }
 
 impl Platform {
@@ -68,6 +92,8 @@ impl Platform {
             0x01 => Some(Self::MacOS),
             0x02 => Some(Self::Windows),
             0x03 => Some(Self::Linux),
+            0x04 => Some(Self::IOS),
+            0x05 => Some(Self::Android),
             _ => None,
         }
     }
@@ -80,6 +106,10 @@ impl Platform {
         { Self::Windows }
         #[cfg(target_os = "linux")]
         { Self::Linux }
+        #[cfg(target_os = "ios")]
+        { Self::IOS }
+        #[cfg(target_os = "android")]
+        { Self::Android }
     }
 }
 
@@ -160,6 +190,9 @@ pub struct StreamInfo {
     /// Display name of the host computer. Absent from hosts that predate it.
     #[serde(default)]
     pub host_name: Option<String>,
+    /// True when post-handshake traffic is encrypted with X25519 + ChaCha20-Poly1305.
+    #[serde(default)]
+    pub encrypted: bool,
 }
 
 /// A single timestamped audio chunk
@@ -173,6 +206,15 @@ pub struct AudioPacket {
     pub timestamp: u64,
     /// PCM audio samples (interleaved, f32)
     pub samples: Vec<f32>,
+}
+
+/// A single timestamped Opus-compressed audio chunk
+#[derive(Debug, Clone, PartialEq)]
+pub struct OpusPacket {
+    pub stream_id: u32,
+    pub sequence: u32,
+    pub timestamp: u64,
+    pub data: Vec<u8>,
 }
 
 /// Volume control
@@ -285,6 +327,79 @@ pub struct ErrorMessage {
     pub message: String,
 }
 
+/// One track in the collaborative session queue
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct QueueItem {
+    pub id: String,
+    pub title: String,
+    pub file_name: String,
+    pub duration_ms: u64,
+    pub added_by: String,
+    pub added_by_id: Uuid,
+    /// Origin label: "host", "upload", "music_app", etc.
+    #[serde(default)]
+    pub source: String,
+}
+
+/// Full queue state broadcast by the host to all connected participants
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+pub struct QueueSnapshot {
+    pub items: Vec<QueueItem>,
+    pub current_id: Option<String>,
+}
+
+/// Remove a track from the collaborative queue
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct QueueRemoveMessage {
+    pub id: String,
+}
+
+/// Reorder a track inside the collaborative queue
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct QueueMoveMessage {
+    pub from_index: usize,
+    pub to_index: usize,
+}
+
+/// Playback navigation action on the collaborative queue
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum QueueCommand {
+    Next,
+    Prev,
+    Jump { id: String },
+    Clear,
+}
+
+/// Begin uploading a local audio file from a participant to the host queue
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct TrackUploadStart {
+    pub upload_id: String,
+    pub file_name: String,
+    pub title: Option<String>,
+    pub size_bytes: u64,
+}
+
+/// Raw bytes chunk belonging to an active track upload
+#[derive(Debug, Clone, PartialEq)]
+pub struct TrackUploadChunk {
+    pub upload_id: String,
+    pub data: Vec<u8>,
+}
+
+/// Finish an active track upload so the host validates and queues it
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct TrackUploadEnd {
+    pub upload_id: String,
+}
+
+/// Host reply when a client track upload fails validation or exceeds limits
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct TrackUploadError {
+    pub upload_id: String,
+    pub reason: String,
+}
+
 /// Error codes
 pub mod error_codes {
     pub const VERSION_MISMATCH: u8 = 0x01;
@@ -305,6 +420,7 @@ pub enum Message {
     SyncResponse(SyncResponse),
     StreamInfo(StreamInfo),
     AudioData(AudioPacket),
+    AudioOpus(OpusPacket),
     Play,
     Pause,
     Stop,
@@ -315,6 +431,16 @@ pub enum Message {
     SpeakerReport(SpeakerReport),
     Heartbeat(HeartbeatMessage),
     Disconnect,
+    QueueState(QueueSnapshot),
+    QueueRemove(QueueRemoveMessage),
+    QueueMove(QueueMoveMessage),
+    QueueAction(QueueCommand),
+    TrackUploadStart(TrackUploadStart),
+    TrackUploadChunk(TrackUploadChunk),
+    TrackUploadEnd(TrackUploadEnd),
+    TrackUploadError(TrackUploadError),
+    KeyExchange([u8; 32]),
+    EncryptedFrame(Vec<u8>),
     Error(ErrorMessage),
 }
 
@@ -327,6 +453,7 @@ impl Message {
             Message::SyncResponse(_) => MessageType::SyncResponse,
             Message::StreamInfo(_) => MessageType::StreamInfo,
             Message::AudioData(_) => MessageType::AudioData,
+            Message::AudioOpus(_) => MessageType::AudioOpus,
             Message::Play => MessageType::Play,
             Message::Pause => MessageType::Pause,
             Message::Stop => MessageType::Stop,
@@ -337,6 +464,16 @@ impl Message {
             Message::SpeakerReport(_) => MessageType::SpeakerReport,
             Message::Heartbeat(_) => MessageType::Heartbeat,
             Message::Disconnect => MessageType::Disconnect,
+            Message::QueueState(_) => MessageType::QueueState,
+            Message::QueueRemove(_) => MessageType::QueueRemove,
+            Message::QueueMove(_) => MessageType::QueueMove,
+            Message::QueueAction(_) => MessageType::QueueAction,
+            Message::TrackUploadStart(_) => MessageType::TrackUploadStart,
+            Message::TrackUploadChunk(_) => MessageType::TrackUploadChunk,
+            Message::TrackUploadEnd(_) => MessageType::TrackUploadEnd,
+            Message::TrackUploadError(_) => MessageType::TrackUploadError,
+            Message::KeyExchange(_) => MessageType::KeyExchange,
+            Message::EncryptedFrame(_) => MessageType::EncryptedFrame,
             Message::Error(_) => MessageType::Error,
         }
     }

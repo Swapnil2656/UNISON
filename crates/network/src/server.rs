@@ -45,7 +45,16 @@ pub struct ConnectedClient {
     pub report: Option<proto::SpeakerReport>,
 }
 
+/// A control/queue/upload message sent by a connected client to the host
+#[derive(Debug, Clone)]
+pub struct ClientMessage {
+    pub device_id: uuid::Uuid,
+    pub device_name: String,
+    pub message: Message,
+}
+
 type ClientList = Arc<Mutex<Vec<ConnectedClient>>>;
+type InboundSender = Arc<Mutex<Option<mpsc::UnboundedSender<ClientMessage>>>>;
 
 /// Something for one client's connection to do, besides streaming
 enum Control {
@@ -68,9 +77,12 @@ pub struct StreamServer {
     port: u16,
     join_code: String,
     host_name: Option<String>,
+    encrypted: bool,
+    codec: proto::Codec,
     clients: ClientList,
     controls: Controls,
     auth_failures: AuthFailures,
+    inbound_tx: InboundSender,
     /// Broadcast channel for sending encoded messages to all client handler tasks
     audio_tx: broadcast::Sender<Arc<Vec<u8>>>,
     /// Accept loop; aborting it also aborts every client handler it spawned
@@ -86,18 +98,55 @@ impl StreamServer {
             port: port.unwrap_or(DEFAULT_PORT),
             join_code: join_code.into(),
             host_name: None,
+            encrypted: false,
+            codec: proto::Codec::PcmF32,
             clients: Arc::new(Mutex::new(Vec::new())),
             controls: Arc::new(Mutex::new(HashMap::new())),
             auth_failures: Arc::new(Mutex::new(HashMap::new())),
+            inbound_tx: Arc::new(Mutex::new(None)),
             audio_tx,
             accept_task: Mutex::new(None),
         }
+    }
+
+    /// Receive non-audio messages sent by connected clients (queue actions,
+    /// track uploads, etc.). Calling this again replaces the receiver.
+    pub fn subscribe_client_messages(&self) -> mpsc::UnboundedReceiver<ClientMessage> {
+        let (tx, rx) = mpsc::unbounded_channel();
+        *lock(&self.inbound_tx) = Some(tx);
+        rx
     }
 
     /// Name shown to the people who join, e.g. this computer's name
     pub fn with_host_name(mut self, name: impl Into<String>) -> Self {
         self.host_name = Some(name.into());
         self
+    }
+
+    /// Enable end-to-end authenticated encryption (X25519 + ChaCha20-Poly1305)
+    /// for all post-handshake traffic.
+    pub fn with_encryption(mut self, enabled: bool) -> Self {
+        self.encrypted = enabled;
+        self
+    }
+
+    pub fn is_encrypted(&self) -> bool {
+        self.encrypted
+    }
+
+    /// Advertise the wire codec (`PcmF32` or `Opus`) sent to clients.
+    pub fn with_codec(mut self, codec: proto::Codec) -> Self {
+        self.codec = codec;
+        self
+    }
+
+    pub fn codec(&self) -> proto::Codec {
+        self.codec
+    }
+
+    /// Send an Opus-compressed audio packet to all connected clients
+    pub fn broadcast_opus(&self, packet: &proto::OpusPacket) -> Result<()> {
+        self.broadcast_message(&Message::AudioOpus(packet.clone()))
     }
 
     /// Snapshot of the currently connected clients
@@ -157,9 +206,12 @@ impl StreamServer {
         let clients = self.clients.clone();
         let controls = self.controls.clone();
         let auth_failures = self.auth_failures.clone();
+        let inbound_tx = self.inbound_tx.clone();
         let audio_tx = self.audio_tx.clone();
         let join_code = self.join_code.clone();
         let host_name = self.host_name.clone();
+        let encrypted = self.encrypted;
+        let codec = self.codec;
 
         let task = tokio::spawn(async move {
             // Handlers live in this set so that they die with the accept loop.
@@ -177,6 +229,7 @@ impl StreamServer {
                             let clients = clients.clone();
                             let controls = controls.clone();
                             let auth_failures = auth_failures.clone();
+                            let inbound_tx = inbound_tx.clone();
                             let audio_rx = audio_tx.subscribe();
                             let join_code = join_code.clone();
                             let host_name = host_name.clone();
@@ -188,9 +241,12 @@ impl StreamServer {
                                     peer.clone(),
                                     join_code,
                                     host_name,
+                                    encrypted,
+                                    codec,
                                     clients,
                                     controls,
                                     auth_failures,
+                                    inbound_tx,
                                     audio_rx,
                                 )
                                 .await
@@ -282,6 +338,21 @@ async fn send<W: AsyncWrite + Unpin>(writer: &mut W, bytes: &[u8]) -> Result<()>
     Ok(())
 }
 
+async fn send_maybe_encrypted<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    cipher: Option<&mut proto::SessionCipher>,
+    bytes: &[u8],
+) -> Result<()> {
+    match cipher {
+        Some(c) => {
+            let sealed = c.encrypt(bytes)?;
+            let wrapped = proto::encode(&Message::EncryptedFrame(sealed))?;
+            send(writer, &wrapped).await
+        }
+        None => send(writer, bytes).await,
+    }
+}
+
 /// Handle a single client connection
 #[allow(clippy::too_many_arguments)]
 async fn handle_client(
@@ -290,9 +361,12 @@ async fn handle_client(
     address: String,
     join_code: String,
     host_name: Option<String>,
+    encrypted: bool,
+    codec: proto::Codec,
     clients: ClientList,
     controls: Controls,
     auth_failures: AuthFailures,
+    inbound_tx: InboundSender,
     mut audio_rx: broadcast::Receiver<Arc<Vec<u8>>>,
 ) -> Result<()> {
     let _ = stream.set_nodelay(true);
@@ -365,13 +439,32 @@ async fn handle_client(
         stream_id: 1,
         sample_rate: proto::DEFAULT_SAMPLE_RATE,
         channels: proto::DEFAULT_CHANNELS,
-        codec: proto::Codec::PcmF32,
+        codec,
         chunk_duration_ms: proto::CHUNK_DURATION_MS,
         total_frames: None,
         host_name,
+        encrypted,
     });
     send(&mut stream, &proto::encode(&accept)?).await?;
-    info!("Client {} ({}) joined", hello.device_name, address);
+
+    // Optional X25519 key exchange for end-to-end encrypted sessions.
+    let (mut tx_cipher, rx_cipher) = if encrypted {
+        let host_kex = proto::KeyExchange::generate();
+        send(&mut stream, &proto::encode(&Message::KeyExchange(host_kex.public_bytes()))?).await?;
+        let client_pub = match tokio::time::timeout(HANDSHAKE_TIMEOUT, read_message(&mut stream)).await {
+            Ok(Ok(Message::KeyExchange(key))) => key,
+            Ok(Ok(other)) => anyhow::bail!("expected KeyExchange, got {:?}", other.msg_type()),
+            Ok(Err(e)) => return Err(e.into()),
+            Err(_) => anyhow::bail!("timed out waiting for client KeyExchange"),
+        };
+        let tx = host_kex.derive_cipher(client_pub, &join_code, *b"H->C");
+        let rx = host_kex.derive_cipher(client_pub, &join_code, *b"C->H");
+        (Some(tx), Some(rx))
+    } else {
+        (None, None)
+    };
+
+    info!("Client {} ({}) joined (encrypted={})", hello.device_name, address, encrypted);
 
     let (mut reader, mut writer) = stream.into_split();
     let mut frames = FrameReader::new();
@@ -386,23 +479,23 @@ async fn handle_client(
                 let hb = Message::Heartbeat(proto::HeartbeatMessage {
                     timestamp: proto::now_ns(),
                 });
-                send(&mut writer, &proto::encode(&hb)?).await?;
+                send_maybe_encrypted(&mut writer, tx_cipher.as_mut(), &proto::encode(&hb)?).await?;
             }
             audio = audio_rx.recv() => match audio {
-                Ok(bytes) => send(&mut writer, &bytes).await?,
+                Ok(bytes) => send_maybe_encrypted(&mut writer, tx_cipher.as_mut(), &bytes).await?,
                 Err(broadcast::error::RecvError::Lagged(n)) => {
                     warn!("Client {} fell behind, skipped {} packets", hello.device_name, n);
                 }
                 Err(broadcast::error::RecvError::Closed) => return Ok(()), // host stopped
             },
             control = control_rx.recv() => match control {
-                Some(Control::Send(bytes)) => send(&mut writer, &bytes).await?,
+                Some(Control::Send(bytes)) => send_maybe_encrypted(&mut writer, tx_cipher.as_mut(), &bytes).await?,
                 Some(Control::Remove(reason)) => {
                     let notice = Message::Error(proto::ErrorMessage {
                         code: proto::error_codes::REMOVED,
                         message: reason,
                     });
-                    let _ = send(&mut writer, &proto::encode(&notice)?).await;
+                    let _ = send_maybe_encrypted(&mut writer, tx_cipher.as_mut(), &proto::encode(&notice)?).await;
                     info!("Removed {} from the session", hello.device_name);
                     return Ok(());
                 }
@@ -413,7 +506,18 @@ async fn handle_client(
                     return Ok(()); // client closed the connection
                 }
                 let host_recv_time = proto::now_ns();
-                while let Some(message) = frames.next_message()? {
+                while let Some(raw_message) = frames.next_message()? {
+                    let message = match (&rx_cipher, raw_message) {
+                        (Some(cipher), Message::EncryptedFrame(sealed)) => {
+                            let plain = cipher.decrypt(&sealed)?;
+                            let (inner, _) = proto::decode(&plain)?;
+                            inner
+                        }
+                        (Some(_), other) => {
+                            anyhow::bail!("rejected unencrypted {:?} on encrypted session", other.msg_type());
+                        }
+                        (None, msg) => msg,
+                    };
                     match message {
                         Message::SyncRequest(req) => {
                             let response = Message::SyncResponse(proto::SyncResponse {
@@ -421,10 +525,10 @@ async fn handle_client(
                                 host_recv_time,
                                 host_send_time: proto::now_ns(),
                             });
-                            send(&mut writer, &proto::encode(&response)?).await?;
+                            send_maybe_encrypted(&mut writer, tx_cipher.as_mut(), &proto::encode(&response)?).await?;
                         }
                         Message::Heartbeat(hb) => {
-                            send(&mut writer, &proto::encode(&Message::Heartbeat(hb))?).await?;
+                            send_maybe_encrypted(&mut writer, tx_cipher.as_mut(), &proto::encode(&Message::Heartbeat(hb))?).await?;
                         }
                         Message::SpeakerReport(report) => {
                             let mut list = lock(&registration.clients);
@@ -433,6 +537,21 @@ async fn handle_client(
                             }
                         }
                         Message::Disconnect => return Ok(()),
+                        other @ (Message::QueueRemove(_)
+                        | Message::QueueMove(_)
+                        | Message::QueueAction(_)
+                        | Message::TrackUploadStart(_)
+                        | Message::TrackUploadChunk(_)
+                        | Message::TrackUploadEnd(_)) => {
+                            let tx = lock(&inbound_tx).clone();
+                            if let Some(tx) = tx {
+                                let _ = tx.send(ClientMessage {
+                                    device_id: hello.device_id,
+                                    device_name: hello.device_name.clone(),
+                                    message: other,
+                                });
+                            }
+                        }
                         _ => {}
                     }
                 }

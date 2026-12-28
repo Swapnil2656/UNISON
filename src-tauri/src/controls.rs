@@ -42,18 +42,23 @@ pub struct OutputDeviceInfo {
     pub id: String,
     pub name: String,
     pub is_default: bool,
+    pub transport: audio::DeviceTransport,
+    pub is_bluetooth: bool,
+    pub suggested_delay_ms: Option<f32>,
 }
 
 #[tauri::command]
 pub fn list_output_devices() -> Vec<OutputDeviceInfo> {
-    let default = audio::default_output_device_name();
-    audio::list_output_devices()
+    audio::list_output_device_details()
         .into_iter()
-        .filter(|name| name != audio::SYSTEM_SOUND_DEVICE_NAME)
-        .map(|name| OutputDeviceInfo {
-            is_default: default.as_deref() == Some(name.as_str()),
-            id: name.clone(),
-            name,
+        .filter(|d| d.name != audio::SYSTEM_SOUND_DEVICE_NAME)
+        .map(|d| OutputDeviceInfo {
+            id: d.name.clone(),
+            name: d.name,
+            is_default: d.is_default,
+            transport: d.transport,
+            is_bluetooth: d.is_bluetooth,
+            suggested_delay_ms: d.suggested_delay_ms,
         })
         .collect()
 }
@@ -116,13 +121,13 @@ pub fn get_local_addresses() -> Vec<String> {
 fn with_file<R>(f: impl FnOnce(&HostSession, &FilePlayer) -> Result<R, String>) -> Result<R, String> {
     with_host(|host| match &host.file {
         Some(file) => f(host, file),
-        None => Err("Play, pause and seek apply to a WAV file. This session shares the computer's sound.".into()),
+        None => Err("Play, pause and seek apply to an audio file. This session shares the computer's sound.".into()),
     })
 }
 
 /// Silence what the speakers and this computer have queued: used when the
 /// timeline jumps (pause, stop, seek)
-fn flush_everywhere(host: &HostSession, message: Message) {
+pub(crate) fn flush_everywhere(host: &HostSession, message: Message) {
     let _ = host.server.broadcast_message(&message);
     host.pipeline.flush();
 }
@@ -180,6 +185,25 @@ pub fn set_master_gain(db: f32) -> Result<f32, String> {
         host.pipeline.set_gain(gain);
         host.gain_db = db;
         Ok(db)
+    })
+}
+
+/// Current master 3-band EQ & soft limiter settings
+#[tauri::command]
+pub fn get_eq_settings() -> audio::EqSettings {
+    match &*lock_session() {
+        Session::Host(host) => host.pipeline.eq(),
+        _ => audio::EqSettings::default(),
+    }
+}
+
+/// Update master 3-band EQ & soft limiter settings in real time
+#[tauri::command]
+pub fn set_eq_settings(settings: audio::EqSettings) -> Result<audio::EqSettings, String> {
+    let clamped = settings.clamped();
+    with_host(|host| {
+        host.pipeline.set_eq(clamped);
+        Ok(clamped)
     })
 }
 
@@ -678,6 +702,12 @@ fn client_telemetry(status: &AppStatus) -> Option<ClientTelemetry> {
 pub fn start_events(app: AppHandle) {
     tauri::async_runtime::spawn(async move {
         loop {
+            {
+                let mut guard = lock_session();
+                if let Session::Host(host) = &mut *guard {
+                    crate::queue::tick_auto_advance(host);
+                }
+            }
             let status = get_status();
             if let Some(telemetry) = host_telemetry(&status) {
                 let _ = app.emit("host_telemetry", telemetry);
@@ -686,6 +716,7 @@ pub fn start_events(app: AppHandle) {
             if let Some(telemetry) = client_telemetry(&status) {
                 let _ = app.emit("client_telemetry", telemetry);
             }
+            let _ = app.emit("queue", crate::queue::get_queue());
             let _ = app.emit("status", status);
             tokio::time::sleep(EVENT_INTERVAL).await;
         }

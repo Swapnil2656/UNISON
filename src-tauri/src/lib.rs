@@ -3,8 +3,12 @@
 //! Tauri backend integrating the audio engine, networking, and sync crates
 //! with the React frontend via commands and events.
 
+mod calibration;
 mod commands;
 mod controls;
+mod music_apps;
+mod queue;
+mod tray;
 
 use tracing_subscriber::EnvFilter;
 
@@ -90,9 +94,22 @@ pub fn run() {
             controls::get_audition,
             controls::set_client_output_volume,
             controls::set_client_output_mute,
+            queue::get_queue,
+            queue::queue_add_file,
+            queue::queue_remove,
+            queue::queue_move,
+            queue::queue_action,
+            music_apps::get_music_apps_state,
+            music_apps::control_music_app,
+            controls::get_eq_settings,
+            controls::set_eq_settings,
+            calibration::acoustic_align_speaker,
         ])
         .setup(|app| {
             controls::start_events(app.handle().clone());
+            if let Err(e) = tray::setup(app.handle()) {
+                tracing::warn!("Could not create menu bar / tray icon: {e}");
+            }
             // Quitting from the terminal (Ctrl-C) or being asked to terminate
             // must tidy up too, or a switched sound output would stay switched.
             #[cfg(unix)]

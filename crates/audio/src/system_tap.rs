@@ -487,7 +487,10 @@ mod tests {
             .fold(0.0f32, |m, s| m.max(s.abs()));
         println!("captured {} packets, peak {peak:.4}", packets.len());
         assert!(!packets.is_empty());
-        assert!(peak > 0.02 && peak < 0.08, "tone of amplitude 0.05 came out as peak {peak}");
+        assert!(
+            peak > 0.02 && peak < 0.08,
+            "tone of amplitude 0.05 came out as peak {peak} (note: macOS returns silence when an unbundled test binary lacks System Audio Recording permission)"
+        );
         assert!(stats.last_signal_ns().is_some());
     }
 

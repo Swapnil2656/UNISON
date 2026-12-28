@@ -71,6 +71,8 @@ pub struct Connection {
     pub outgoing: mpsc::Sender<Message>,
     /// Stream parameters announced by the host
     pub stream: proto::StreamInfo,
+    /// True when post-handshake traffic is authenticated and encrypted
+    pub encrypted: bool,
 }
 
 /// Stream client that connects to a SyncSpeaker host
@@ -207,6 +209,36 @@ impl StreamClient {
             }
         };
 
+        let encrypted = stream_info.encrypted;
+        let (mut tx_cipher, rx_cipher) = if encrypted {
+            let host_pub = match tokio::time::timeout(HANDSHAKE_TIMEOUT, read_message(&mut stream)).await {
+                Ok(Ok(Message::KeyExchange(key))) => key,
+                Ok(Ok(other)) => {
+                    return Err(ConnectError::Protocol(ProtocolError::InvalidPayload(format!(
+                        "expected KeyExchange, got {:?}",
+                        other.msg_type()
+                    ))))
+                }
+                Ok(Err(ProtocolError::Io(e))) => return Err(ConnectError::Io(e)),
+                Ok(Err(e)) => return Err(ConnectError::Protocol(e)),
+                Err(_) => {
+                    return Err(ConnectError::Io(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "host did not complete key exchange",
+                    )))
+                }
+            };
+            let client_kex = proto::KeyExchange::generate();
+            stream
+                .write_all(&proto::encode(&Message::KeyExchange(client_kex.public_bytes())).map_err(ConnectError::Protocol)?)
+                .await?;
+            let tx = client_kex.derive_cipher(host_pub, join_code, *b"C->H");
+            let rx = client_kex.derive_cipher(host_pub, join_code, *b"H->C");
+            (Some(tx), Some(rx))
+        } else {
+            (None, None)
+        };
+
         let (mut read_half, mut write_half) = stream.into_split();
         let (incoming_tx, incoming_rx) = mpsc::channel::<Received>(512);
         let (outgoing_tx, mut outgoing_rx) = mpsc::channel::<Message>(64);
@@ -214,13 +246,25 @@ impl StreamClient {
         // Writer: ends (and closes our side) when the sender is dropped.
         tokio::spawn(async move {
             while let Some(msg) = outgoing_rx.recv().await {
-                match proto::encode(&msg) {
-                    Ok(bytes) => {
-                        if write_half.write_all(&bytes).await.is_err() {
-                            break;
-                        }
+                let encoded = match proto::encode(&msg) {
+                    Ok(bytes) => bytes,
+                    Err(e) => {
+                        warn!("Could not encode outgoing message: {}", e);
+                        continue;
                     }
-                    Err(e) => warn!("Could not encode outgoing message: {}", e),
+                };
+                let wire = match tx_cipher.as_mut() {
+                    Some(cipher) => match cipher.encrypt(&encoded).and_then(|s| proto::encode(&Message::EncryptedFrame(s))) {
+                        Ok(bytes) => bytes,
+                        Err(e) => {
+                            warn!("Could not encrypt outgoing message: {}", e);
+                            continue;
+                        }
+                    },
+                    None => encoded,
+                };
+                if write_half.write_all(&wire).await.is_err() {
+                    break;
                 }
             }
             let _ = write_half.shutdown().await;
@@ -253,7 +297,23 @@ impl StreamClient {
                 let received_at_ns = proto::now_ns();
                 loop {
                     match frames.next_message() {
-                        Ok(Some(message)) => {
+                        Ok(Some(raw_message)) => {
+                            let message = match (&rx_cipher, raw_message) {
+                                (Some(cipher), Message::EncryptedFrame(sealed)) => {
+                                    match cipher.decrypt(&sealed).and_then(|plain| proto::decode(&plain)) {
+                                        Ok((inner, _)) => inner,
+                                        Err(e) => {
+                                            warn!("Failed to decrypt/decode frame from host: {}", e);
+                                            return;
+                                        }
+                                    }
+                                }
+                                (Some(_), other) => {
+                                    warn!("Rejected unencrypted {:?} on encrypted session", other.msg_type());
+                                    return;
+                                }
+                                (None, msg) => msg,
+                            };
                             let received = Received { message, received_at_ns };
                             if incoming_tx.send(received).await.is_err() {
                                 return; // receiver dropped
@@ -275,6 +335,7 @@ impl StreamClient {
             incoming: incoming_rx,
             outgoing: outgoing_tx,
             stream: stream_info,
+            encrypted,
         })
     }
 }

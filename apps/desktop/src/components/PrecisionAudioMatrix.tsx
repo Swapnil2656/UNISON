@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from "react";
-import { RotateCcw, Save, Sparkles, Volume2 } from "lucide-react";
-import type { ChannelMode, ClientSpeakerInfo } from "../lib/api";
+import { Mic, RotateCcw, Save, Sparkles, Volume2, VolumeX } from "lucide-react";
+import type { ChannelMode, ClientSpeakerInfo, EqSettings } from "../lib/api";
+import * as api from "../lib/api";
 import { spacedCode, useAppStore } from "../store/useAppStore";
 
 const MODES: ChannelMode[] = ["Stereo", "Left", "Right", "Mono"];
@@ -34,10 +35,13 @@ const ToggleChip: React.FC<{
   );
 };
 
+const ZONE_OPTIONS = ["Unassigned", "Living Room", "Kitchen", "Bedroom", "Office", "Patio"];
+
 const MixerStrip: React.FC<{ client: ClientSpeakerInfo }> = ({ client }) => {
-  const { speaker, testTone } = useAppStore();
+  const { speaker, testTone, speakerZones, setSpeakerZone, setNotice, fail } = useAppStore();
   const [delay, setDelay] = useState(client.delay_ms);
   const [balance, setBalance] = useState(client.balance);
+  const [measuring, setMeasuring] = useState(false);
 
   useEffect(() => setDelay(client.delay_ms), [client.delay_ms]);
   useEffect(() => setBalance(client.balance), [client.balance]);
@@ -75,6 +79,16 @@ const MixerStrip: React.FC<{ client: ClientSpeakerInfo }> = ({ client }) => {
           <div className="text-[11px] font-mono text-white/48 tabular truncate">
             {client.output_latency_ms === null ? "Card delay unknown" : `${client.output_latency_ms.toFixed(1)} ms card`}
           </div>
+          <select
+            aria-label={`${client.name} zone`}
+            value={speakerZones[client.name] || "Unassigned"}
+            onChange={(e) => setSpeakerZone(client.name, e.target.value === "Unassigned" ? "" : e.target.value)}
+            className="mt-1 bg-white/[0.06] border border-white/[0.12] rounded-full px-2 py-0.5 text-[10px] text-white/75 focus:outline-none"
+          >
+            {ZONE_OPTIONS.map((z) => (
+              <option key={z} value={z}>{z}</option>
+            ))}
+          </select>
         </div>
       </div>
 
@@ -181,6 +195,31 @@ const MixerStrip: React.FC<{ client: ClientSpeakerInfo }> = ({ client }) => {
         />
         <button
           type="button"
+          disabled={measuring}
+          onClick={async () => {
+            setMeasuring(true);
+            try {
+              const res = await api.acousticAlignSpeaker(client.id);
+              if (res.confidence >= 0.25) {
+                commitDelay(res.delay_ms);
+                setNotice({ kind: "info", text: `${client.name}: ${res.message} Applied to delay trim.` });
+              } else {
+                setNotice({ kind: "info", text: `${client.name}: ${res.message}` });
+              }
+            } catch (e) {
+              fail(e);
+            } finally {
+              setMeasuring(false);
+            }
+          }}
+          title="Acoustic Align using host microphone"
+          aria-label={`Acoustic align ${client.name}`}
+          className={`lg-btn w-7 h-7 rounded-full flex items-center justify-center ${measuring ? "animate-pulse" : ""}`}
+        >
+          <Mic className="w-3.5 h-3.5" />
+        </button>
+        <button
+          type="button"
           onClick={() => testTone(client.id)}
           title="Play 440 Hz test tone (1.5s)"
           aria-label={`Test tone on ${client.name}`}
@@ -188,6 +227,127 @@ const MixerStrip: React.FC<{ client: ClientSpeakerInfo }> = ({ client }) => {
         >
           <Volume2 className="w-3.5 h-3.5" />
         </button>
+      </div>
+    </div>
+  );
+};
+
+const EqPanel: React.FC = () => {
+  const [eq, setEq] = useState<EqSettings>({ low_db: 0, mid_db: 0, high_db: 0, limiter_enabled: false });
+
+  useEffect(() => {
+    api.getEqSettings().then(setEq).catch(() => {});
+  }, []);
+
+  const update = (patch: Partial<EqSettings>) => {
+    const next = { ...eq, ...patch };
+    setEq(next);
+    api.setEqSettings(next).then(setEq).catch(() => {});
+  };
+
+  const bands: Array<{ key: "low_db" | "mid_db" | "high_db"; label: string; freq: string }> = [
+    { key: "low_db", label: "Low", freq: "120 Hz" },
+    { key: "mid_db", label: "Mid", freq: "1 kHz" },
+    { key: "high_db", label: "High", freq: "8 kHz" },
+  ];
+
+  return (
+    <div className="lg-panel rounded-[22px] p-4 flex flex-col gap-3">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div>
+          <div className="text-[13.5px] font-semibold text-white">Master EQ &amp; Limiter</div>
+          <div className="text-[11px] text-white/48">3-band tone shaping with transparent soft anti-clip limiting.</div>
+        </div>
+        <div className="flex items-center gap-2">
+          <ToggleChip
+            on={eq.limiter_enabled}
+            onClick={() => update({ limiter_enabled: !eq.limiter_enabled })}
+            label={eq.limiter_enabled ? "Limiter On" : "Limiter Off"}
+            title="Soft anti-clip limiter"
+            tone="indigo"
+          />
+          <button
+            type="button"
+            onClick={() => update({ low_db: 0, mid_db: 0, high_db: 0 })}
+            className="lg-btn h-7 px-3 rounded-full text-[11px] font-medium"
+          >
+            Flat
+          </button>
+        </div>
+      </div>
+
+      <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+        {bands.map(({ key, label, freq }) => (
+          <label key={key} className="lg-card rounded-[16px] px-3.5 py-2.5 flex flex-col gap-1.5">
+            <div className="flex items-center justify-between text-[11.5px]">
+              <span className="font-semibold text-white">
+                {label} <span className="text-white/45 font-normal">· {freq}</span>
+              </span>
+              <span className="font-mono text-white/80 tabular">
+                {eq[key] > 0 ? `+${eq[key].toFixed(1)}` : eq[key].toFixed(1)} dB
+              </span>
+            </div>
+            <input
+              type="range"
+              min={-12}
+              max={12}
+              step={0.5}
+              value={eq[key]}
+              onChange={(e) => update({ [key]: Number(e.target.value) })}
+              className="lg-slider w-full"
+            />
+          </label>
+        ))}
+      </div>
+    </div>
+  );
+};
+
+const ZonesPanel: React.FC = () => {
+  const { clients, speakerZones, setZoneMute, setZoneVolume } = useAppStore();
+  const zones = Array.from(new Set(clients.map((c) => speakerZones[c.name] || "Unassigned")));
+  if (clients.length === 0 || (zones.length === 1 && zones[0] === "Unassigned")) return null;
+
+  return (
+    <div className="lg-panel rounded-[22px] p-4 flex flex-col gap-3">
+      <div>
+        <div className="text-[13.5px] font-semibold text-white">Speaker Zones</div>
+        <div className="text-[11px] text-white/48">Control volume and mute across grouped rooms at once.</div>
+      </div>
+      <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3">
+        {zones.map((zone) => {
+          const members = clients.filter((c) => (speakerZones[c.name] || "Unassigned") === zone);
+          const avgVol = members.reduce((acc, c) => acc + c.volume, 0) / members.length;
+          const allMuted = members.every((c) => c.muted);
+          return (
+            <div key={zone} className="lg-card rounded-[16px] p-3 flex flex-col gap-2">
+              <div className="flex items-center justify-between">
+                <div>
+                  <div className="text-[12.5px] font-semibold text-white">{zone}</div>
+                  <div className="text-[10.5px] text-white/48">{members.length} speaker{members.length === 1 ? "" : "s"}</div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setZoneMute(zone, !allMuted)}
+                  className={`h-7 px-2.5 rounded-full text-[11px] font-medium flex items-center gap-1 ${
+                    allMuted ? "lg-tint-rose text-rose-100" : "lg-btn text-white/80"
+                  }`}
+                >
+                  {allMuted ? <VolumeX className="w-3 h-3" /> : <Volume2 className="w-3 h-3" />}
+                  {allMuted ? "Muted" : "Mute"}
+                </button>
+              </div>
+              <input
+                type="range"
+                min={0}
+                max={100}
+                value={Math.round(avgVol * 100)}
+                onChange={(e) => setZoneVolume(zone, Number(e.target.value) / 100)}
+                className="lg-slider w-full"
+              />
+            </div>
+          );
+        })}
       </div>
     </div>
   );
@@ -287,6 +447,9 @@ export const PrecisionAudioMatrix: React.FC = () => {
           </button>
         </div>
       </div>
+
+      {host && <EqPanel />}
+      {host && <ZonesPanel />}
 
       {!host ? (
         <div className="lg-card rounded-[24px] border-dashed px-6 py-12 text-center text-[13px] text-white/55">
