@@ -56,6 +56,8 @@ const GlassSwitch: React.FC<{ checked: boolean; onChange: (v: boolean) => void; 
 export const IdleModeSelector: React.FC = () => {
   const s = useAppStore();
   const [showOptions, setShowOptions] = useState(false);
+  const [showAdvancedHost, setShowAdvancedHost] = useState(false);
+  const [showAdvancedJoin, setShowAdvancedJoin] = useState(false);
   const busy = s.busy !== null;
   const sources = s.devices?.sources ?? [];
   const activeSource = sources.find((x) => x.id === s.soundSource);
@@ -330,23 +332,6 @@ export const IdleModeSelector: React.FC = () => {
                   <GlassSwitch id="encrypt-session" checked={s.encrypted} onChange={(v) => s.set({ encrypted: v })} />
                 </div>
 
-                <div className="flex flex-col gap-1.5 pt-1">
-                  <label htmlFor="wss-relay-url" className="text-[11px] font-medium text-white/58 pl-1">
-                    Custom WSS relay URL (optional — port 443 for strict Wi-Fi)
-                  </label>
-                  <input
-                    id="wss-relay-url"
-                    type="text"
-                    placeholder="wss://relay.yourdomain.com"
-                    value={s.relayUrl}
-                    onChange={(e) => s.set({ relayUrl: e.target.value })}
-                    className="lg-input w-full h-9 rounded-full px-3.5 text-[12px] font-mono placeholder:font-sans placeholder:text-white/35"
-                  />
-                  <span className="text-[10.5px] text-white/42 pl-1 leading-snug">
-                    Uses outbound HTTPS/443 (bypasses campus blocks on bore.pub ports). Self-host with <code className="font-mono text-white/65">crates/relay</code>.
-                  </span>
-                </div>
-
                 <div className="flex items-start justify-between gap-3 pt-1">
                   <div className="flex flex-col gap-0.5">
                     <label htmlFor="internet-relay" className="text-[12.5px] font-medium text-white/92 flex items-center gap-1.5 cursor-pointer">
@@ -354,10 +339,36 @@ export const IdleModeSelector: React.FC = () => {
                       Allow remote networks (relay)
                     </label>
                     <span className="text-[11px] text-white/50 leading-snug">
-                      Routes via bore.pub. Turn on encryption above when using remote networks.
+                      Auto-enables encrypted Opus over built-in HTTPS/443 relay (~58 MB/hr/listener). Just share your 5-digit code.
                     </span>
                   </div>
                   <GlassSwitch id="internet-relay" checked={s.internet} onChange={(v) => s.set({ internet: v })} />
+                </div>
+
+                <div className="flex flex-col gap-1.5 pt-1 border-t border-white/[0.08]">
+                  <button
+                    type="button"
+                    onClick={() => setShowAdvancedHost(!showAdvancedHost)}
+                    className="flex items-center justify-between text-[11px] font-medium text-white/52 hover:text-white/80 transition-colors pt-1"
+                  >
+                    <span>Advanced relay override</span>
+                    <ChevronDown className={`w-3.5 h-3.5 transition-transform ${showAdvancedHost ? "rotate-180" : ""}`} />
+                  </button>
+                  {showAdvancedHost && (
+                    <>
+                      <input
+                        id="wss-relay-url"
+                        type="text"
+                        placeholder="Default: wss://syncspeaker-relay.onrender.com"
+                        value={s.relayUrl}
+                        onChange={(e) => s.set({ relayUrl: e.target.value })}
+                        className="lg-input w-full h-9 rounded-full px-3.5 text-[12px] font-mono placeholder:font-sans placeholder:text-white/35"
+                      />
+                      <span className="text-[10.5px] text-white/42 pl-1 leading-snug">
+                        Leave blank to use the built-in relay. Self-host anytime with <code className="font-mono text-white/65">crates/relay</code>.
+                      </span>
+                    </>
+                  )}
                 </div>
               </div>
             )}
@@ -431,17 +442,24 @@ export const IdleModeSelector: React.FC = () => {
           </div>
 
           <div className="flex flex-col gap-1.5">
-            <label htmlFor="join-relay-url" className="text-[11px] font-medium text-white/58 pl-1">
-              WSS relay URL (optional — for campus/hostel Wi-Fi)
-            </label>
-            <input
-              id="join-relay-url"
-              type="text"
-              placeholder="wss://relay.yourdomain.com"
-              value={s.relayUrl}
-              onChange={(e) => s.set({ relayUrl: e.target.value })}
-              className="lg-input w-full h-9 rounded-full px-3.5 text-[12px] font-mono placeholder:font-sans placeholder:text-white/35"
-            />
+            <button
+              type="button"
+              onClick={() => setShowAdvancedJoin(!showAdvancedJoin)}
+              className="flex items-center justify-between text-[11px] font-medium text-white/50 hover:text-white/78 transition-colors px-1"
+            >
+              <span>Advanced (custom relay URL)</span>
+              <ChevronDown className={`w-3.5 h-3.5 transition-transform ${showAdvancedJoin ? "rotate-180" : ""}`} />
+            </button>
+            {showAdvancedJoin && (
+              <input
+                id="join-relay-url"
+                type="text"
+                placeholder="Default: wss://syncspeaker-relay.onrender.com"
+                value={s.relayUrl}
+                onChange={(e) => s.set({ relayUrl: e.target.value })}
+                className="lg-input w-full h-9 rounded-full px-3.5 text-[12px] font-mono placeholder:font-sans placeholder:text-white/35"
+              />
+            )}
           </div>
 
           <button

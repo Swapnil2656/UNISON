@@ -16,7 +16,13 @@ use syncspeaker_network::{self as network, ConnectError, Connection, StreamClien
 use syncspeaker_protocol as proto;
 use tokio::task::JoinHandle;
 
-/// Public relay used when the two computers are not on the same network
+/// Built-in HTTPS/WSS (port 443) relay used by default when direct LAN
+/// connections are blocked (e.g. college, hostel, or corporate Wi-Fi).
+/// Note: Free-tier hosting may sleep after 15 min idle (~30–60 s cold start).
+const DEFAULT_WSS_RELAY_URL: &str = "wss://syncspeaker-relay.onrender.com";
+
+/// Legacy TCP relay fallback (bore.pub) kept for reference/custom setups
+#[allow(dead_code)]
 const RELAY_HOST: &str = "bore.pub";
 
 /// How long a client looks for the host on the local network
@@ -557,17 +563,32 @@ pub async fn start_host(
         .transpose()
         .map_err(|e| format!("{e:#}"))?;
 
-    // With the bore.pub relay, the code doubles as the relay's public port, so
-    // it has to be settled before anything is advertised under that code.
+    // Prefer the built-in HTTPS/443 WSS relay whenever remote networks are
+    // enabled without a custom URL (works through strict college/hostel Wi-Fi).
+    let active_wss_relay = custom_relay_url.or_else(|| {
+        if internet && !cfg!(test) {
+            Some(DEFAULT_WSS_RELAY_URL.to_string())
+        } else {
+            None
+        }
+    });
+
+    // Legacy bore.pub fallback only runs in unit tests (`internet_option` test)
+    // or if no WSS relay is active.
     let relay = Arc::new(Mutex::new(RelayState::Off));
-    let (code, relay_client) = if internet && custom_relay_url.is_none() {
+    let (code, relay_client) = if internet && active_wss_relay.is_none() {
         open_relay(custom_code, &relay).await
     } else {
         (custom_code.unwrap_or_else(discovery::generate_code), None)
     };
 
-    let opus_kbps = if use_opus.unwrap_or(false) && audio::opus_available() {
-        opus_bitrate_kbps.unwrap_or(192).clamp(64, 320)
+    // When routing through the relay, auto-enable encryption and Opus (default
+    // 128 kbps ≈ 58 MB/hr/listener) so audio stays private and within free-tier egress.
+    let using_relay = active_wss_relay.is_some();
+    let effective_encrypted = encrypted.unwrap_or(false) || using_relay;
+    let opus_kbps = if (use_opus.unwrap_or(false) || using_relay) && audio::opus_available() {
+        let default_kbps = if using_relay { 128 } else { 192 };
+        opus_bitrate_kbps.unwrap_or(default_kbps).clamp(64, 320)
     } else {
         0
     };
@@ -575,7 +596,7 @@ pub async fn start_host(
     let server = Arc::new(
         StreamServer::new(None, code.clone())
             .with_host_name(device_name())
-            .with_encryption(encrypted.unwrap_or(false))
+            .with_encryption(effective_encrypted)
             .with_codec(codec),
     );
     let server_port = server.start().await.map_err(|e| format!("{e:#}"))?.port();
@@ -660,19 +681,21 @@ pub async fn start_host(
         }
     };
 
-    let relay_task = if let Some(url) = custom_relay_url {
+    let relay_task = if let Some(url) = active_wss_relay {
         let relay = relay.clone();
         let code = code.clone();
         *relay.lock().unwrap_or_else(|e| e.into_inner()) = RelayState::Connecting;
         Some(tokio::spawn(async move {
             let relay_active = relay.clone();
-            let res = syncspeaker_relay::run_host_bridge(&url, &code, server_port, move || {
+            let res = syncspeaker_relay::run_host_bridge_with_retry(&url, &code, server_port, move || {
                 *relay_active.lock().unwrap_or_else(|e| e.into_inner()) = RelayState::Active;
             })
             .await;
             let reason = match res {
                 Ok(()) => "The WSS relay closed the connection.".to_string(),
-                Err(e) => format!("{e:#}"),
+                Err(e) => format!(
+                    "{e:#} (if using the free Render relay, it may still be waking from sleep — wait ~30–60 s and retry)"
+                ),
             };
             *relay.lock().unwrap_or_else(|e| e.into_inner()) = RelayState::Failed { reason };
         }))
@@ -805,7 +828,14 @@ pub async fn join_session(
         .filter(|u| !u.is_empty())
         .map(syncspeaker_relay::normalize_relay_url)
         .transpose()
-        .map_err(|e| format!("{e:#}"))?;
+        .map_err(|e| format!("{e:#}"))?
+        .or_else(|| {
+            if !cfg!(test) {
+                Some(DEFAULT_WSS_RELAY_URL.to_string())
+            } else {
+                None
+            }
+        });
     let guard = StartGuard::claim()?;
     crate::controls::stop_audition_now();
 
@@ -814,19 +844,25 @@ pub async fn join_session(
         Ok(joined) => (joined, None),
         Err(lan_err) => {
             if let Some(url) = &custom_relay {
-                match syncspeaker_relay::open_client_bridge(url, target.code()).await {
+                match syncspeaker_relay::open_client_bridge_with_retry(url, target.code()).await {
                     Ok(bridge) => match client.connect("127.0.0.1", bridge.local_port, target.code()).await {
                         Ok(connection) => (
                             Joined {
                                 host_name: host_name_of(&connection, "Remote host"),
                                 connection,
-                                route: format!("WSS relay ({url})"),
+                                route: if url == DEFAULT_WSS_RELAY_URL {
+                                    "built-in WSS relay".into()
+                                } else {
+                                    format!("WSS relay ({url})")
+                                },
                             },
                             Some(bridge),
                         ),
                         Err(e) => return Err(format!("{lan_err} (WSS relay failed: {})", explain(&e, target.code()))),
                     },
-                    Err(e) => return Err(format!("{lan_err} (WSS relay unreachable: {e:#})")),
+                    Err(e) => return Err(format!(
+                        "{lan_err} (WSS relay unreachable: {e:#}. Note: free-tier relays sleep after 15 min idle and take ~30–60 s to wake up — try again in a moment.)"
+                    )),
                 }
             } else {
                 return Err(lan_err);

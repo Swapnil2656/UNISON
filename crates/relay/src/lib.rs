@@ -520,6 +520,60 @@ impl Drop for ClientBridge {
     }
 }
 
+/// Open an outbound WebSocket to `<relay_base_url>/join/<code>` with gentle
+/// cold-start retries (useful for sleeping free-tier relays like Render, which
+/// take ~30–60 s to wake up on the first request).
+pub async fn open_client_bridge_with_retry(relay_base_url: &str, code: &str) -> Result<ClientBridge> {
+    let delays_s = [0u64, 3, 6, 10, 15];
+    let mut last_err = None;
+    for (i, delay) in delays_s.iter().enumerate() {
+        if *delay > 0 {
+            tokio::time::sleep(std::time::Duration::from_secs(*delay)).await;
+        }
+        match open_client_bridge(relay_base_url, code).await {
+            Ok(bridge) => return Ok(bridge),
+            Err(e) => {
+                warn!("WSS relay join attempt {}/{} failed: {e:#}", i + 1, delays_s.len());
+                last_err = Some(e);
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| anyhow::anyhow!("Could not reach WSS relay")))
+}
+
+/// Host bridge wrapper with cold-start retries for sleeping free-tier relays.
+pub async fn run_host_bridge_with_retry(
+    relay_base_url: &str,
+    code: &str,
+    local_port: u16,
+    mut on_connected: impl FnMut() + Send,
+) -> Result<()> {
+    let delays_s = [0u64, 3, 6, 10, 15];
+    let mut last_err = None;
+    for (i, delay) in delays_s.iter().enumerate() {
+        if *delay > 0 {
+            tokio::time::sleep(std::time::Duration::from_secs(*delay)).await;
+        }
+        let mut connected = false;
+        let res = run_host_bridge(relay_base_url, code, local_port, || {
+            connected = true;
+            on_connected();
+        })
+        .await;
+        match res {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                if connected {
+                    return Err(e);
+                }
+                warn!("WSS relay host attempt {}/{} failed: {e:#}", i + 1, delays_s.len());
+                last_err = Some(e);
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| anyhow::anyhow!("Could not reach WSS relay")))
+}
+
 /// Open an outbound WebSocket to `<relay_base_url>/join/<code>` and expose it
 /// as a local loopback TCP port for `StreamClient::connect("127.0.0.1", port, code)`.
 pub async fn open_client_bridge(relay_base_url: &str, code: &str) -> Result<ClientBridge> {

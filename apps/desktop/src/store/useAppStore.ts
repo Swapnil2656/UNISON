@@ -207,7 +207,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   internet: false,
   encrypted: true,
   useOpus: true,
-  opusBitrateKbps: 192,
+  opusBitrateKbps: 128,
   relayUrl: typeof localStorage !== "undefined" ? localStorage.getItem(RELAY_URL_KEY) ?? "" : "",
   hostOutput: "",
   file: null,
