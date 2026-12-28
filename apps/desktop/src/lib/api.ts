@@ -1,4 +1,4 @@
-// Typed bridge to the SyncSpeaker backend: every command and live event the
+// Typed bridge to the Unison backend: every command and live event the
 // interface uses, with the same shapes the Rust side sends.
 
 import { invoke } from "@tauri-apps/api/core";

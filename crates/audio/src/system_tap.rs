@@ -26,7 +26,7 @@ use tokio::sync::mpsc::UnboundedSender;
 use crate::AudioCapture;
 
 /// Name of the private input device that carries the tapped sound (macOS)
-pub const SYSTEM_SOUND_DEVICE_NAME: &str = "SyncSpeaker System Audio";
+pub const SYSTEM_SOUND_DEVICE_NAME: &str = "Unison System Audio";
 
 /// Whether this computer can capture its own sound without a loopback driver
 pub fn native_system_capture_supported() -> bool {
@@ -299,7 +299,7 @@ mod imp {
         let tap = NSDictionary::from_slices(&[&*tap_keys[0], &*tap_keys[1]], &tap_values);
         let taps = NSArray::from_retained_slice(&[tap]);
 
-        let uid = NSString::from_str(&format!("com.syncspeaker.system-audio.{tap_uid}"));
+        let uid = NSString::from_str(&format!("com.unison.system-audio.{tap_uid}"));
         let name = NSString::from_str(SYSTEM_SOUND_DEVICE_NAME);
         let yes = NSNumber::new_bool(true);
         let no = NSNumber::new_bool(false);

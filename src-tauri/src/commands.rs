@@ -143,7 +143,7 @@ pub(crate) struct HostSession {
     /// Capturing with the operating system's own capture (no loopback device)
     pub(crate) builtin_capture: bool,
     /// This computer's speakers play the original live, ahead of the others
-    /// (Windows' built-in capture); SyncSpeaker does not play here
+    /// (Windows' built-in capture); Unison does not play here
     pub(crate) original_stays_audible: bool,
     /// The system sound output to put back when hosting stops, if this
     /// session changed it
@@ -315,12 +315,12 @@ fn no_source_help() -> String {
          and pick “CABLE Output” as the sound to share"
     } else if cfg!(target_os = "linux") {
         "run PulseAudio or PipeWire with its pactl tool (packages pulseaudio-utils or pipewire-pulse); \
-         SyncSpeaker then sets everything up by itself"
+         Unison then sets everything up by itself"
     } else {
         "update to macOS 14.2 or later, or install the free BlackHole driver and pick it as the sound to share"
     };
     format!(
-        "This computer has no way to share its own sound yet, and SyncSpeaker never uses the microphone \
+        "This computer has no way to share its own sound yet, and Unison never uses the microphone \
          instead. To share everything it plays, {setup}."
     )
 }
@@ -343,7 +343,7 @@ fn choose_capture_source(
         }
         Some(name) if audio::is_system_sound_source(name) => Ok(CaptureSource::Device(name.to_string())),
         Some(name) => Err(format!(
-            "'{name}' is a microphone or other input, not this computer's sound. SyncSpeaker only shares \
+            "'{name}' is a microphone or other input, not this computer's sound. Unison only shares \
              what this computer plays."
         )),
         // An installed loopback device is the long-proven route; the built-in
@@ -1170,7 +1170,7 @@ const RELAY_ADVICE: &str = "If the two computers are on different networks, or t
 fn not_found_message(code: &str, notes: &SearchNotes) -> String {
     if let Some(found) = &notes.unreachable_host {
         return format!(
-            "{found} Either the host's firewall is blocking SyncSpeaker (allow it to accept incoming \
+            "{found} Either the host's firewall is blocking Unison (allow it to accept incoming \
              connections), or this network does not let devices connect to each other. {RELAY_ADVICE}"
         );
     }
@@ -1202,7 +1202,7 @@ fn not_found_message(code: &str, notes: &SearchNotes) -> String {
 
     format!(
         "No session with code {code} was found.{summary} Check that the host is running, both devices are on the same \
-         network, and firewalls allow SyncSpeaker. On college/hostel Wi-Fi that blocks peer-to-peer traffic or high ports, \
+         network, and firewalls allow Unison. On college/hostel Wi-Fi that blocks peer-to-peer traffic or high ports, \
          try typing CODE@HOST_IP, switching to a phone hotspot, or enabling the internet relay. {RELAY_ADVICE}"
     )
 }

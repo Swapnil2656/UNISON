@@ -195,13 +195,13 @@ impl StreamServer {
             .await
             .with_context(|| {
                 format!(
-                    "Port {} is already in use. Is another SyncSpeaker host running on this computer?",
+                    "Port {} is already in use. Is another Unison host running on this computer?",
                     self.port
                 )
             })?;
 
         let addr = listener.local_addr()?;
-        info!("SyncSpeaker server listening on {}", addr);
+        info!("Unison server listening on {}", addr);
 
         let clients = self.clients.clone();
         let controls = self.controls.clone();

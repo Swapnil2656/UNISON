@@ -109,7 +109,7 @@ impl RelayServer {
             .await
             .with_context(|| format!("Could not bind relay server to {bind_addr}"))?;
         let addr = listener.local_addr()?;
-        info!("SyncSpeaker WS relay listening on {}", addr);
+        info!("Unison WS relay listening on {}", addr);
 
         let rooms: Rooms = Arc::new(Mutex::new(HashMap::new()));
         let task = tokio::spawn(async move {

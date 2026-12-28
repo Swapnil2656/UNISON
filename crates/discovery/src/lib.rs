@@ -1,4 +1,4 @@
-//! SyncSpeaker session discovery
+//! Unison session discovery
 //!
 //! A host advertises its session on the local network over mDNS/Bonjour,
 //! tagged with a short numeric session code. A client that is given the same
@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use tracing::{debug, info, warn};
 
 /// Service type for mDNS advertisement
-pub const SERVICE_TYPE: &str = "_syncspeaker._tcp.local.";
+pub const SERVICE_TYPE: &str = "_unison._tcp.local.";
 
 /// TXT record key carrying the session code
 const TXT_CODE: &str = "code";
@@ -157,8 +157,8 @@ impl ServiceAdvertiser {
     pub fn start(code: &str, device_name: &str, port: u16, protocol_version: u8) -> Result<Self> {
         let daemon = new_daemon()?;
 
-        let instance_name = format!("SyncSpeaker-{code}");
-        let host_name = format!("syncspeaker-{code}.local.");
+        let instance_name = format!("Unison-{code}");
+        let host_name = format!("unison-{code}.local.");
         let version = protocol_version.to_string();
         let properties = [
             (TXT_CODE, code),
@@ -234,7 +234,7 @@ pub fn find_host(code: &str, timeout: Duration) -> Result<Option<DiscoveredHost>
                 found = Some(DiscoveredHost {
                     name: service
                         .get_property_val_str(TXT_NAME)
-                        .unwrap_or("SyncSpeaker host")
+                        .unwrap_or("Unison host")
                         .to_string(),
                     addresses,
                     port: service.get_port(),
@@ -326,7 +326,7 @@ pub fn browse_sessions(timeout: Duration, mut found: impl FnMut(&DiscoveredHost)
                 let host = DiscoveredHost {
                     name: service
                         .get_property_val_str(TXT_NAME)
-                        .unwrap_or("SyncSpeaker host")
+                        .unwrap_or("Unison host")
                         .to_string(),
                     addresses,
                     port: service.get_port(),

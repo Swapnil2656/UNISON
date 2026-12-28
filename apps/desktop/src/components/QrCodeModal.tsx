@@ -15,8 +15,8 @@ export const QrCodeModal: React.FC<Props> = ({ code, address, onClose }) => {
   const [copied, setCopied] = useState(false);
 
   const link = address
-    ? `syncspeaker://join?code=${encodeURIComponent(code)}&host=${encodeURIComponent(address)}`
-    : `syncspeaker://join?code=${encodeURIComponent(code)}`;
+    ? `unison://join?code=${encodeURIComponent(code)}&host=${encodeURIComponent(address)}`
+    : `unison://join?code=${encodeURIComponent(code)}`;
 
   useEffect(() => {
     QRCode.toDataURL(link, {

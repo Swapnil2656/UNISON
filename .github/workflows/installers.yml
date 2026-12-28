@@ -80,7 +80,7 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: SyncSpeaker-${{ matrix.name }}
+          name: Unison-${{ matrix.name }}
           if-no-files-found: error
           path: ${{ matrix.files }}
 
@@ -102,7 +102,7 @@ jobs:
         with:
           draft: true
           prerelease: ${{ contains(github.ref_name, '-') }}
-          name: SyncSpeaker ${{ github.ref_name }}
+          name: Unison ${{ github.ref_name }}
           files: installers/*
           body: |
             Installers for macOS (Apple Silicon and Intel), Windows and Linux.

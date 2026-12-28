@@ -1,4 +1,4 @@
-//! Menu bar / system tray mini-controller for SyncSpeaker.
+//! Menu bar / system tray mini-controller for Unison.
 //!
 //! Provides one-click access to Show Window, Play / Pause, Stop Session, and
 //! Quit without needing to pull the main window to the front.
@@ -12,17 +12,17 @@ use crate::controls::flush_everywhere;
 use syncspeaker_protocol::Message;
 
 pub fn setup(app: &AppHandle) -> tauri::Result<()> {
-    let show = MenuItem::with_id(app, "show", "Show SyncSpeaker", true, None::<&str>)?;
+    let show = MenuItem::with_id(app, "show", "Show Unison", true, None::<&str>)?;
     let play_pause = MenuItem::with_id(app, "play_pause", "Play / Pause", true, None::<&str>)?;
     let stop = MenuItem::with_id(app, "stop", "Stop Session", true, None::<&str>)?;
     let sep = PredefinedMenuItem::separator(app)?;
-    let quit = MenuItem::with_id(app, "quit", "Quit SyncSpeaker", true, None::<&str>)?;
+    let quit = MenuItem::with_id(app, "quit", "Quit Unison", true, None::<&str>)?;
 
     let menu = Menu::with_items(app, &[&show, &sep, &play_pause, &stop, &sep, &quit])?;
 
     let mut builder = TrayIconBuilder::new()
         .menu(&menu)
-        .tooltip("SyncSpeaker")
+        .tooltip("Unison")
         .show_menu_on_left_click(false)
         .on_menu_event(|app, event| match event.id.as_ref() {
             "show" => reveal_main_window(app),

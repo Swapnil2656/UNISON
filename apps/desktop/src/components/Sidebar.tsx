@@ -1,5 +1,5 @@
 import React, { useState } from "react";
-import { Activity, AudioWaveform, Check, Copy, Gauge, ListMusic, Lock, QrCode, SlidersHorizontal, Sparkles } from "lucide-react";
+import { Activity, Check, Copy, Gauge, ListMusic, Lock, QrCode, SlidersHorizontal, Sparkles } from "lucide-react";
 import { formatUptime, spacedCode, useAppStore, type View } from "../store/useAppStore";
 import { QrCodeModal } from "./QrCodeModal";
 
@@ -91,13 +91,11 @@ export const Sidebar: React.FC = () => {
 
       {/* Brand Identity */}
       <div className="px-4 pb-5 flex items-center gap-3">
-        <div className="w-9 h-9 rounded-[12px] bg-gradient-to-br from-white/30 via-indigo-400/50 to-cyan-300/45 p-[1px] shadow-[0_8px_22px_-6px_rgba(99,130,255,0.75)] shrink-0">
-          <div className="w-full h-full rounded-[11px] bg-[#0e1226]/55 backdrop-blur-xl flex items-center justify-center">
-            <AudioWaveform className="w-[18px] h-[18px] text-white" />
-          </div>
+        <div className="w-9 h-9 rounded-[11px] bg-[#090a10] border border-white/[0.16] flex items-center justify-center shrink-0 overflow-hidden">
+          <img src="/unison-mark.png" alt="Unison" className="w-6 h-6 object-contain" />
         </div>
         <div className="min-w-0">
-          <div className="text-[14.5px] font-semibold tracking-tight text-white leading-tight">SyncSpeaker</div>
+          <div className="text-[15px] font-semibold tracking-tight text-white leading-tight">Unison</div>
           <div className="text-[11px] text-white/48 leading-tight truncate">
             {appInfo ? `v${appInfo.version} · Liquid Audio` : "Liquid Audio"}
           </div>

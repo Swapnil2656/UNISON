@@ -4,7 +4,7 @@
 //! track files directly into the queue. What works cleanly and legally is:
 //! - Reading what is currently playing (title, artist, album, position, state)
 //! - Controlling playback (play/pause, next, previous)
-//! - Streaming the music app's audio output across SyncSpeaker via system
+//! - Streaming the music app's audio output across Unison via system
 //!   sound capture (or per-app capture on macOS 14.2+).
 
 use serde::{Deserialize, Serialize};

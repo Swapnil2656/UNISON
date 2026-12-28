@@ -20,7 +20,7 @@ export const Header: React.FC = () => {
             ? "Now Hosting"
             : mode === "client"
               ? status?.client?.host_name ?? "Speaker"
-              : "SyncSpeaker";
+              : "Unison";
 
   const badge =
     mode === "host"

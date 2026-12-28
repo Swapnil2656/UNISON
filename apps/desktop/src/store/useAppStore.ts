@@ -35,15 +35,15 @@ export interface Confirm {
 
 /** Devices that carry a computer's own sound back in; never play into them */
 export const isLoopback = (name: string) =>
-  /blackhole|loopback|soundflower|vb-audio|vb-cable|cable (in|out)put|voicemeeter|monitor of|syncspeaker system audio/i.test(
+  /blackhole|loopback|soundflower|vb-audio|vb-cable|cable (in|out)put|voicemeeter|monitor of|unison system audio|syncspeaker system audio/i.test(
     name,
   );
 
 // ── Speaker settings remembered across sessions, by speaker name ─────────
 
 type Remembered = Omit<SpeakerSettings, "muted"> & { muted: boolean };
-const SPEAKERS_KEY = "syncspeaker.speakers";
-const presetKey = (slot: number) => `syncspeaker.preset.${slot}`;
+const SPEAKERS_KEY = "unison.speakers";
+const presetKey = (slot: number) => `unison.preset.${slot}`;
 
 function readJson<T>(key: string): T | null {
   try {
@@ -190,8 +190,8 @@ let auditionTimer: ReturnType<typeof setInterval> | null = null;
 let unlistenFns: Array<() => void> = [];
 let listenersBound = false;
 
-const RELAY_URL_KEY = "syncspeaker.relayUrl";
-const ZONES_KEY = "syncspeaker.zones";
+const RELAY_URL_KEY = "unison.relayUrl";
+const ZONES_KEY = "unison.zones";
 
 export const useAppStore = create<AppState>((set, get) => ({
   appInfo: null,

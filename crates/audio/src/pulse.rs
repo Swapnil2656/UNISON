@@ -159,7 +159,7 @@ pub(crate) mod session {
         if let Ok(modules) = pactl(&["list", "short", "modules"]) {
             for module in parse_share_modules(&modules, SHARE_SINK) {
                 let _ = pactl(&["unload-module", &module.to_string()]);
-                info!("Removed a SyncSpeaker output left from an earlier run");
+                info!("Removed a Unison output left from an earlier run");
             }
         }
     }
@@ -182,11 +182,11 @@ pub(crate) mod session {
                 "load-module",
                 "module-null-sink",
                 &format!("sink_name={SHARE_SINK}"),
-                "sink_properties=device.description=SyncSpeaker",
+                "sink_properties=device.description=Unison",
             ])?
             .trim()
             .parse()
-            .context("Unexpected answer when creating the SyncSpeaker output")?;
+            .context("Unexpected answer when creating the Unison output")?;
 
             let me = std::process::id();
             for input in sink_inputs() {
@@ -244,7 +244,7 @@ pub(crate) mod session {
                     return Ok(());
                 }
                 if Instant::now() > deadline {
-                    bail!("The sound server did not show SyncSpeaker's recording stream");
+                    bail!("The sound server did not show Unison's recording stream");
                 }
                 std::thread::sleep(Duration::from_millis(50));
             }
@@ -292,7 +292,7 @@ Sink Input #43
 	Client: 78
 	Sink: 3
 	Properties:
-		application.name = \"SyncSpeaker\"
+		application.name = \"Unison\"
 		application.process.id = \"9001\"
 
 Sink Input #44

@@ -80,11 +80,11 @@ const SilenceNotice: React.FC<{ host: HostStatus }> = ({ host }) => {
     <div className="lg-tint-amber rounded-[22px] p-4 flex items-start gap-3">
       <AlertTriangle className="w-4 h-4 text-amber-200 shrink-0 mt-0.5" />
       <div className="text-[12.5px] text-amber-50 leading-relaxed flex flex-col gap-2">
-        <span className="font-semibold">No audio reaching SyncSpeaker</span>
+        <span className="font-semibold">No audio reaching Unison</span>
         {host.builtin_capture ? (
           <span>
             Play audio on this computer. If something is already playing, allow{" "}
-            {appInfo?.platform === "macos" ? "SyncSpeaker" : "the app"} in System Settings › Privacy &amp; Security ›
+            {appInfo?.platform === "macos" ? "Unison" : "the app"} in System Settings › Privacy &amp; Security ›
             Screen &amp; System Audio Recording, then restart hosting.
           </span>
         ) : routed ? (
@@ -522,7 +522,7 @@ export const HostCommandCenter: React.FC = () => {
           <div className="lg-card rounded-[24px] border-dashed px-6 py-10 flex flex-col items-center gap-2 text-center">
             <span className="text-[13.5px] font-medium text-white/85">Waiting for speakers to join</span>
             <span className="text-[12.5px] text-white/52 max-w-md">
-              Open SyncSpeaker on another Mac, PC, or Linux machine, enter{" "}
+              Open Unison on another Mac, PC, or Linux machine, enter{" "}
               <span className="font-mono text-white font-semibold">{spacedCode(host.code)}</span>, and click Join.
             </span>
           </div>

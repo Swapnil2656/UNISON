@@ -22,7 +22,7 @@ function loopbackHelp(platform: string | undefined) {
     case "windows":
       return "install the free VB-CABLE driver, set Windows' sound output to “CABLE Input”, and share “CABLE Output”";
     case "linux":
-      return "create a virtual output (pactl load-module module-null-sink sink_name=syncspeaker), make it the default, and share its monitor";
+      return "create a virtual output (pactl load-module module-null-sink sink_name=unison), make it the default, and share its monitor";
     default:
       return "update to macOS 14.2 or later, or install the free BlackHole 2ch driver";
   }
@@ -178,7 +178,7 @@ export const IdleModeSelector: React.FC = () => {
                 </div>
               ) : (
                 <div className="lg-tint-amber rounded-2xl p-3.5 text-[12.5px] text-amber-50 leading-relaxed">
-                  SyncSpeaker never records the microphone. To share system audio, {loopbackHelp(s.appInfo?.platform)}.
+                  Unison never records the microphone. To share system audio, {loopbackHelp(s.appInfo?.platform)}.
                   You can still broadcast an audio file right away.
                 </div>
               )}
@@ -513,7 +513,7 @@ export const IdleModeSelector: React.FC = () => {
                     type="button"
                     disabled={busy || !host.compatible}
                     onClick={() => s.join(host.code)}
-                    title={host.compatible ? "" : "This computer runs a different version of SyncSpeaker"}
+                    title={host.compatible ? "" : "This computer runs a different version of Unison"}
                     className={`h-7 px-3.5 rounded-full text-[11.5px] font-semibold shrink-0 ${
                       host.compatible ? "lg-btn-emerald" : "lg-btn"
                     }`}

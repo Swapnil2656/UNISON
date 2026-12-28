@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 authors.workspace = true
 license.workspace = true
-description = "SyncSpeaker desktop application"
+description = "Unison desktop application"
 
 [lib]
 name = "syncspeaker_desktop_lib"

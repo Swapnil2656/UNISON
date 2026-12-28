@@ -76,6 +76,7 @@ pub fn heuristic_transport(name: &str) -> DeviceTransport {
         || lower.contains("vb-cable")
         || lower.contains("cable ")
         || lower.contains("virtual")
+        || lower.contains("unison")
         || lower.contains("syncspeaker")
     {
         DeviceTransport::Virtual

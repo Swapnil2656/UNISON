@@ -31,11 +31,11 @@ pub enum ConnectError {
     /// Nothing answered at that address
     #[error("could not reach {0}")]
     Unreachable(String),
-    /// Something answered, but it is not a SyncSpeaker host
-    #[error("{0} is not a SyncSpeaker host")]
+    /// Something answered, but it is not a Unison host
+    #[error("{0} is not a Unison host")]
     NotSyncSpeaker(String),
     /// The other computer runs an incompatible version of the app
-    #[error("the host runs a different SyncSpeaker version (protocol v{0}); update both computers to the same version")]
+    #[error("the host runs a different Unison version (protocol v{0}); update both computers to the same version")]
     VersionMismatch(u8),
     /// The host refused us, e.g. because the session code is wrong
     #[error("{0}")]
@@ -168,7 +168,7 @@ impl StreamClient {
         match tokio::time::timeout(HANDSHAKE_TIMEOUT, read_message(&mut stream)).await {
             Ok(Ok(Message::Welcome(welcome))) => {
                 info!(
-                    "Reached SyncSpeaker host: {} Hz, {} ch, {:?}",
+                    "Reached Unison host: {} Hz, {} ch, {:?}",
                     welcome.sample_rate, welcome.channels, welcome.codec
                 );
             }

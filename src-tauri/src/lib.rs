@@ -1,4 +1,4 @@
-//! SyncSpeaker Desktop Application
+//! Unison Desktop Application
 //!
 //! Tauri backend integrating the audio engine, networking, and sync crates
 //! with the React frontend via commands and events.
@@ -47,7 +47,7 @@ pub fn run() {
         )
         .init();
 
-    tracing::info!("SyncSpeaker starting...");
+    tracing::info!("Unison starting...");
 
     #[cfg(unix)]
     raise_open_file_limit();
@@ -134,7 +134,7 @@ pub fn run() {
             Ok(())
         })
         .build(tauri::generate_context!())
-        .expect("error while running SyncSpeaker")
+        .expect("error while running Unison")
         .run(|_app, event| {
             if let tauri::RunEvent::Exit = event {
                 commands::shutdown();

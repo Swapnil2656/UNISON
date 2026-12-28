@@ -4,7 +4,7 @@
 <dict>
 	<!-- The app is signed with the hardened runtime, which blocks every audio
 	     input (BlackHole, and the system-sound capture) unless this is set.
-	     SyncSpeaker never captures the microphone itself. -->
+	     Unison never captures the microphone itself. -->
 	<key>com.apple.security.device.audio-input</key>
 	<true/>
 </dict>
