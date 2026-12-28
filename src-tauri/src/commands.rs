@@ -19,7 +19,7 @@ use tokio::task::JoinHandle;
 /// Built-in HTTPS/WSS (port 443) relay used by default when direct LAN
 /// connections are blocked (e.g. college, hostel, or corporate Wi-Fi).
 /// Note: Free-tier hosting may sleep after 15 min idle (~30–60 s cold start).
-const DEFAULT_WSS_RELAY_URL: &str = "wss://syncspeaker-relay.onrender.com";
+pub(crate) const DEFAULT_WSS_RELAY_URL: &str = "wss://syncspeaker-relay.onrender.com";
 
 /// Legacy TCP relay fallback (bore.pub) kept for reference/custom setups
 #[allow(dead_code)]

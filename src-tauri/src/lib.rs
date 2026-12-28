@@ -107,6 +107,10 @@ pub fn run() {
         ])
         .setup(|app| {
             controls::start_events(app.handle().clone());
+            // Silently wake the built-in relay in the background (keeps webview CSP strict).
+            tauri::async_runtime::spawn(async {
+                syncspeaker_relay::prewarm_relay(commands::DEFAULT_WSS_RELAY_URL).await;
+            });
             if let Err(e) = tray::setup(app.handle()) {
                 tracing::warn!("Could not create menu bar / tray icon: {e}");
             }

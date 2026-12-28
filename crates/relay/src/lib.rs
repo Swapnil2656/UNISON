@@ -520,6 +520,23 @@ impl Drop for ClientBridge {
     }
 }
 
+/// Fire-and-forget wake-up ping to `<relay_base_url>/health` over TLS/TCP.
+///
+/// Reuses the existing `tokio-tungstenite` + `rustls` stack (zero extra HTTP
+/// dependencies, zero webview CSP changes). Wakes sleeping free-tier relays
+/// like Render in the background while silently ignoring offline/non-101 replies.
+pub async fn prewarm_relay(relay_base_url: &str) {
+    let Ok(base) = normalize_relay_url(relay_base_url) else {
+        return;
+    };
+    let url = format!("{base}/health");
+    let _ = tokio::time::timeout(
+        std::time::Duration::from_secs(60),
+        connect_async(&url),
+    )
+    .await;
+}
+
 /// Open an outbound WebSocket to `<relay_base_url>/join/<code>` with gentle
 /// cold-start retries (useful for sleeping free-tier relays like Render, which
 /// take ~30–60 s to wake up on the first request).
