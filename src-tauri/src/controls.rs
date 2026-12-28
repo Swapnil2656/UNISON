@@ -14,7 +14,7 @@ use syncspeaker_network::ConnectedClient;
 use syncspeaker_protocol::{self as proto, ChannelMode, Message, TestTone};
 use tauri::{AppHandle, Emitter};
 
-use crate::commands::{get_status, lan_addresses, spawn_player, AppStatus, HostSession, Session, SESSION};
+use crate::commands::{get_status, lan_addresses, lock_session, spawn_player, AppStatus, HostSession, Session};
 
 /// How often the interface is sent fresh status and telemetry
 const EVENT_INTERVAL: Duration = Duration::from_millis(250);
@@ -27,7 +27,7 @@ const GAIN_FLOOR_DB: f32 = -60.0;
 const GAIN_CEILING_DB: f32 = 6.0;
 
 fn with_host<R>(f: impl FnOnce(&mut HostSession) -> Result<R, String>) -> Result<R, String> {
-    match &mut *SESSION.lock().unwrap() {
+    match &mut *lock_session() {
         Session::Host(host) => f(host),
         _ => Err("Not hosting a session.".into()),
     }
@@ -61,7 +61,7 @@ pub fn list_output_devices() -> Vec<OutputDeviceInfo> {
 /// Move this computer's playback to another output device, mid-session.
 #[tauri::command]
 pub fn set_output_device(device_name: String) -> Result<(), String> {
-    let mut session = SESSION.lock().unwrap();
+    let mut session = lock_session();
     let (handle, stop_player, output_device) = match &mut *session {
         Session::Host(host) => {
             // Playing into the device being captured would feed back forever.
@@ -480,7 +480,7 @@ impl From<&discovery::DiscoveredHost> for DiscoveredHostInfo {
 /// event the moment it answers.
 #[tauri::command]
 pub async fn scan_lan(app: AppHandle) -> Result<Vec<DiscoveredHostInfo>, String> {
-    let own_code = match &*SESSION.lock().unwrap() {
+    let own_code = match &*lock_session() {
         Session::Host(host) => Some(host.code.clone()),
         _ => None,
     };
@@ -524,7 +524,7 @@ static AUDITION: Mutex<Option<Audition>> = Mutex::new(None);
 /// Play a file on this computer only, before sharing it
 #[tauri::command]
 pub async fn audition_audio_file(file_path: String, output_device: Option<String>) -> Result<String, String> {
-    if !matches!(&*SESSION.lock().unwrap(), Session::Idle) {
+    if !matches!(&*lock_session(), Session::Idle) {
         return Err("Stop the current session to preview a file.".into());
     }
     stop_audition_now();
@@ -538,7 +538,7 @@ pub async fn audition_audio_file(file_path: String, output_device: Option<String
     let file = FilePlayer::start(path, tx, 120_000_000, true).map_err(|e| format!("{e:#}"))?;
     let pipeline = HostPipeline::start_local(rx, handle.buffer());
 
-    *AUDITION.lock().unwrap() = Some(Audition {
+    *AUDITION.lock().unwrap_or_else(|e| e.into_inner()) = Some(Audition {
         file,
         _pipeline: pipeline,
         _stop_player: stop_player,
@@ -554,7 +554,7 @@ pub fn stop_audition() {
 /// The preview's progress, while one is playing
 #[tauri::command]
 pub fn get_audition() -> Option<Transport> {
-    let mut audition = AUDITION.lock().unwrap();
+    let mut audition = AUDITION.lock().unwrap_or_else(|e| e.into_inner());
     let transport = audition.as_ref()?.file.transport();
     if !transport.playing {
         *audition = None; // reached the end
@@ -563,7 +563,7 @@ pub fn get_audition() -> Option<Transport> {
 }
 
 pub(crate) fn stop_audition_now() {
-    AUDITION.lock().unwrap().take();
+    AUDITION.lock().unwrap_or_else(|e| e.into_inner()).take();
 }
 
 // ─────────────────────────────────────────────────────────────────────────
@@ -572,7 +572,7 @@ pub(crate) fn stop_audition_now() {
 
 #[tauri::command]
 pub fn set_client_output_volume(volume: f32) -> Result<(), String> {
-    match &mut *SESSION.lock().unwrap() {
+    match &mut *lock_session() {
         Session::Client(client) => {
             client.local_volume = if volume.is_finite() { volume.clamp(0.0, 1.0) } else { 1.0 };
             client.apply_local_volume();
@@ -584,7 +584,7 @@ pub fn set_client_output_volume(volume: f32) -> Result<(), String> {
 
 #[tauri::command]
 pub fn set_client_output_mute(muted: bool) -> Result<(), String> {
-    match &mut *SESSION.lock().unwrap() {
+    match &mut *lock_session() {
         Session::Client(client) => {
             client.local_muted = muted;
             client.apply_local_volume();

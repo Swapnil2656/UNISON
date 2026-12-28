@@ -226,20 +226,25 @@ impl StreamClient {
             let _ = write_half.shutdown().await;
         });
 
-        // Reader: ends when the host goes away or the receiver is dropped.
+        // Reader: ends when the host goes away, stops answering, or the receiver is dropped.
+        const READ_TIMEOUT: Duration = Duration::from_secs(15);
         tokio::spawn(async move {
             let mut frames = FrameReader::new();
             loop {
                 tokio::select! {
                     _ = incoming_tx.closed() => return,
-                    more = frames.fill(&mut read_half) => match more {
-                        Ok(true) => {}
-                        Ok(false) => {
+                    res = tokio::time::timeout(READ_TIMEOUT, frames.fill(&mut read_half)) => match res {
+                        Ok(Ok(true)) => {}
+                        Ok(Ok(false)) => {
                             info!("Host closed the connection");
                             return;
                         }
-                        Err(e) => {
+                        Ok(Err(e)) => {
                             warn!("Connection to host lost: {}", e);
+                            return;
+                        }
+                        Err(_) => {
+                            warn!("Connection to host timed out after {:?}", READ_TIMEOUT);
                             return;
                         }
                     },

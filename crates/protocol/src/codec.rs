@@ -162,9 +162,12 @@ fn encode_payload(msg: &Message) -> Result<Vec<u8>, ProtocolError> {
         }
         Message::Error(err) => {
             buf.write_u8(err.code)?;
-            let msg_bytes = err.message.as_bytes();
-            buf.write_u16::<LittleEndian>(msg_bytes.len() as u16)?;
-            buf.write_all(msg_bytes)?;
+            let mut end = err.message.len().min(u16::MAX as usize);
+            while !err.message.is_char_boundary(end) {
+                end -= 1;
+            }
+            buf.write_u16::<LittleEndian>(end as u16)?;
+            buf.write_all(&err.message.as_bytes()[..end])?;
         }
     }
 
@@ -250,6 +253,17 @@ fn decode_payload(msg_type: MessageType, payload: &[u8]) -> Result<Message, Prot
             let sequence = cursor.read_u32::<LittleEndian>()?;
             let timestamp = cursor.read_u64::<LittleEndian>()?;
             let sample_bytes = cursor.read_u32::<LittleEndian>()? as usize;
+            if sample_bytes % 4 != 0 {
+                return Err(ProtocolError::InvalidPayload(
+                    "sample_bytes must be a multiple of 4".into(),
+                ));
+            }
+            let remaining = payload.len().saturating_sub(cursor.position() as usize);
+            if sample_bytes > remaining {
+                return Err(ProtocolError::InvalidPayload(format!(
+                    "declared {sample_bytes} sample bytes, only {remaining} bytes available"
+                )));
+            }
             let num_samples = sample_bytes / 4;
 
             let mut samples = Vec::with_capacity(num_samples);
@@ -315,6 +329,12 @@ fn decode_payload(msg_type: MessageType, payload: &[u8]) -> Result<Message, Prot
         MessageType::Error => {
             let code = cursor.read_u8()?;
             let msg_len = cursor.read_u16::<LittleEndian>()? as usize;
+            let remaining = payload.len().saturating_sub(cursor.position() as usize);
+            if msg_len > remaining {
+                return Err(ProtocolError::InvalidPayload(format!(
+                    "declared {msg_len} error message bytes, only {remaining} bytes available"
+                )));
+            }
             let mut msg_bytes = vec![0u8; msg_len];
             cursor.read_exact(&mut msg_bytes)?;
             let message = String::from_utf8(msg_bytes)

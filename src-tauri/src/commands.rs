@@ -45,6 +45,10 @@ pub(crate) enum Session {
 
 pub(crate) static SESSION: Mutex<Session> = Mutex::new(Session::Idle);
 
+pub(crate) fn lock_session() -> std::sync::MutexGuard<'static, Session> {
+    SESSION.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// Claims the session slot while a start/join is in progress and gives it
 /// back if that fails, so a failed attempt never leaves the app stuck.
 pub(crate) struct StartGuard {
@@ -53,7 +57,7 @@ pub(crate) struct StartGuard {
 
 impl StartGuard {
     pub(crate) fn claim() -> Result<Self, String> {
-        let mut session = SESSION.lock().unwrap();
+        let mut session = lock_session();
         match *session {
             Session::Idle => {
                 *session = Session::Starting;
@@ -66,7 +70,7 @@ impl StartGuard {
     }
 
     fn commit(mut self, session: Session) {
-        *SESSION.lock().unwrap() = session;
+        *lock_session() = session;
         self.committed = true;
     }
 }
@@ -74,7 +78,7 @@ impl StartGuard {
 impl Drop for StartGuard {
     fn drop(&mut self) {
         if !self.committed {
-            *SESSION.lock().unwrap() = Session::Idle;
+            *lock_session() = Session::Idle;
         }
     }
 }
@@ -586,7 +590,7 @@ pub async fn start_host(
                 Ok(()) => "The relay closed the connection.".to_string(),
                 Err(e) => format!("{e:#}"),
             };
-            *relay.lock().unwrap() = RelayState::Failed { reason };
+            *relay.lock().unwrap_or_else(|e| e.into_inner()) = RelayState::Failed { reason };
         })
     });
 
@@ -642,7 +646,7 @@ async fn open_relay(
     custom_code: Option<String>,
     state: &Arc<Mutex<RelayState>>,
 ) -> (String, Option<bore_cli::client::Client>) {
-    *state.lock().unwrap() = RelayState::Connecting;
+    *state.lock().unwrap_or_else(|e| e.into_inner()) = RelayState::Connecting;
     let generated = custom_code.is_none();
     let mut failure = String::new();
 
@@ -650,7 +654,7 @@ async fn open_relay(
     for _ in 0..if generated { 5 } else { 1 } {
         let code = custom_code.clone().unwrap_or_else(discovery::generate_code);
         let Some(port) = discovery::code_as_port(&code) else {
-            *state.lock().unwrap() = RelayState::Failed {
+            *state.lock().unwrap_or_else(|e| e.into_inner()) = RelayState::Failed {
                 reason: "To be reachable over the internet the code must be a number from 1024 to 65535.".into(),
             };
             return (code, None);
@@ -663,7 +667,7 @@ async fn open_relay(
         .await;
         match attempt {
             Ok(Ok(client)) => {
-                *state.lock().unwrap() = RelayState::Active;
+                *state.lock().unwrap_or_else(|e| e.into_inner()) = RelayState::Active;
                 return (code, Some(client));
             }
             Ok(Err(e)) => {
@@ -680,7 +684,7 @@ async fn open_relay(
         }
     }
 
-    *state.lock().unwrap() = RelayState::Failed { reason: failure };
+    *state.lock().unwrap_or_else(|e| e.into_inner()) = RelayState::Failed { reason: failure };
     (custom_code.unwrap_or_else(discovery::generate_code), None)
 }
 
@@ -1000,12 +1004,14 @@ fn explain(error: &ConnectError, code: &str) -> String {
 /// Stop hosting or leave the session.
 #[tauri::command]
 pub async fn stop_session() -> Result<(), String> {
-    let session = std::mem::replace(&mut *SESSION.lock().unwrap(), Session::Idle);
-    if matches!(session, Session::Starting) {
-        // Leave an in-progress start alone; it owns the slot.
-        *SESSION.lock().unwrap() = Session::Starting;
-        return Err("Still starting, one moment…".into());
-    }
+    let session = {
+        let mut guard = lock_session();
+        if matches!(*guard, Session::Starting) {
+            // Leave an in-progress start alone; it owns the slot.
+            return Err("Still starting, one moment…".into());
+        }
+        std::mem::replace(&mut *guard, Session::Idle)
+    };
     // Tearing down says goodbye on the network, which can take a moment.
     tokio::task::spawn_blocking(move || drop(session))
         .await
@@ -1015,7 +1021,7 @@ pub async fn stop_session() -> Result<(), String> {
 /// Stop any session immediately. Called when the app is closing, so that a
 /// sound output this app switched is switched back.
 pub fn shutdown() {
-    let session = std::mem::replace(&mut *SESSION.lock().unwrap(), Session::Idle);
+    let session = std::mem::replace(&mut *lock_session(), Session::Idle);
     drop(session);
 }
 
@@ -1023,7 +1029,7 @@ pub fn shutdown() {
 /// by making it the system's sound output. Undone when hosting stops.
 #[tauri::command]
 pub fn route_system_sound() -> Result<(), String> {
-    match &mut *SESSION.lock().unwrap() {
+    match &mut *lock_session() {
         Session::Host(host) => host.route_system_sound(),
         _ => Err("Not hosting a session.".into()),
     }
@@ -1032,7 +1038,7 @@ pub fn route_system_sound() -> Result<(), String> {
 /// While hosting: put the system's sound output back to what it was.
 #[tauri::command]
 pub fn restore_system_sound() -> Result<(), String> {
-    match &mut *SESSION.lock().unwrap() {
+    match &mut *lock_session() {
         Session::Host(host) => {
             host.restore_system_sound();
             Ok(())
@@ -1044,7 +1050,7 @@ pub fn restore_system_sound() -> Result<(), String> {
 /// Adjust this speaker's timing by ear: positive plays later, negative earlier.
 #[tauri::command]
 pub fn set_sync_trim(trim_ms: i64) -> Result<i64, String> {
-    match &*SESSION.lock().unwrap() {
+    match &*lock_session() {
         Session::Client(client) => Ok(client.pipeline.set_trim_ms(trim_ms)),
         _ => Err("Not joined to a session.".into()),
     }
@@ -1119,7 +1125,7 @@ pub struct AppStatus {
 
 #[tauri::command]
 pub fn get_status() -> AppStatus {
-    match &*SESSION.lock().unwrap() {
+    match &*lock_session() {
         Session::Idle => AppStatus { mode: "idle", host: None, client: None },
         Session::Starting => AppStatus { mode: "starting", host: None, client: None },
         Session::Host(host) => {
@@ -1154,7 +1160,7 @@ pub fn get_status() -> AppStatus {
                     restore_output: host.restore_output.clone(),
                     level,
                     silent_ms,
-                    relay: host.relay.lock().unwrap().clone(),
+                    relay: host.relay.lock().unwrap_or_else(|e| e.into_inner()).clone(),
                     source_kind: host.source_kind,
                     transport: host.file.as_ref().map(|f| f.transport()),
                     gain_db: host.gain_db,

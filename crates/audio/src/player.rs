@@ -89,7 +89,7 @@ struct Tone {
 #[derive(Clone)]
 pub struct PlayerHandle {
     buffer: SharedSampleBuffer,
-    volume: Arc<Mutex<f32>>,
+    volume_bits: Arc<AtomicU32>,
     tone: Arc<Mutex<Option<Tone>>>,
     /// Output latency in microseconds as the sound card reports it, or
     /// `u32::MAX` while unknown
@@ -106,7 +106,7 @@ impl PlayerHandle {
     pub fn new() -> Self {
         Self {
             buffer: new_sample_buffer(),
-            volume: Arc::new(Mutex::new(1.0)),
+            volume_bits: Arc::new(AtomicU32::new(1.0f32.to_bits())),
             tone: Arc::new(Mutex::new(None)),
             latency_us: Arc::new(AtomicU32::new(u32::MAX)),
         }
@@ -119,28 +119,26 @@ impl PlayerHandle {
 
     /// Volume, 0.0 to 1.0
     pub fn set_volume(&self, volume: f32) {
-        if let Ok(mut v) = self.volume.lock() {
-            *v = volume.clamp(0.0, 1.0);
-        }
+        let clamped = if volume.is_finite() { volume.clamp(0.0, 1.0) } else { 1.0 };
+        self.volume_bits.store(clamped.to_bits(), Ordering::Relaxed);
     }
 
     pub fn volume(&self) -> f32 {
-        self.volume.lock().map(|v| *v).unwrap_or(1.0)
+        f32::from_bits(self.volume_bits.load(Ordering::Relaxed))
     }
 
     /// Mix a sine tone into the output, on top of whatever is playing
     pub fn play_tone(&self, frequency_hz: f32, duration_ms: u32) {
-        if let Ok(mut tone) = self.tone.lock() {
-            *tone = Some(Tone {
-                frequency_hz: frequency_hz.clamp(20.0, 20_000.0),
-                remaining_s: duration_ms as f32 / 1000.0,
-                phase: 0.0,
-            });
-        }
+        let mut tone = self.tone.lock().unwrap_or_else(|e| e.into_inner());
+        *tone = Some(Tone {
+            frequency_hz: frequency_hz.clamp(20.0, 20_000.0),
+            remaining_s: duration_ms as f32 / 1000.0,
+            phase: 0.0,
+        });
     }
 
     pub fn tone_playing(&self) -> bool {
-        self.tone.lock().map(|t| t.is_some()).unwrap_or(false)
+        self.tone.lock().unwrap_or_else(|e| e.into_inner()).is_some()
     }
 
     /// Delay between handing audio to the sound card and it being heard, as
@@ -170,6 +168,8 @@ pub struct Renderer {
     dest_channels: usize,
     /// Source frames consumed per output frame when the ring is on target
     baseline_ratio: f32,
+    /// Smoothed ring-level error in seconds, to filter out 20 ms packet bursts
+    smoothed_error_s: f32,
     /// Position between `last` and the next source frame, 0.0 to 1.0
     pos: f32,
     /// The most recent source frame taken from the ring
@@ -186,6 +186,7 @@ impl Renderer {
             source_channels: (source.channels as usize).clamp(1, 2),
             dest_channels: dest_channels.max(1) as usize,
             baseline_ratio: source.sample_rate as f32 / dest_sample_rate as f32,
+            smoothed_error_s: 0.0,
             pos: 0.0,
             last: [0.0; 2],
         }
@@ -197,18 +198,19 @@ impl Renderer {
         T: cpal::FromSample<f32>,
     {
         let vol = self.handle.volume();
-        let mut tone_slot = self.handle.tone.lock().unwrap();
-        let mut buf = self.handle.buffer.lock().unwrap();
+        let mut tone_slot = self.handle.tone.try_lock().ok();
+        let mut buf = self.handle.buffer.lock().unwrap_or_else(|e| e.into_inner());
 
-        // Hold the ring at its target depth
-        let target_depth = self.source_sample_rate
-            * (self.source_channels as f32)
-            * (TARGET_RING_MS as f32 / 1000.0);
-        let error = buf.len() as f32 - target_depth;
+        // Hold the ring at its target depth using a low-pass filtered error
+        // in seconds so 20 ms packet bursts do not modulate pitch.
+        let samples_per_sec = self.source_sample_rate * (self.source_channels as f32);
+        let target_depth = samples_per_sec * (TARGET_RING_MS as f32 / 1000.0);
+        let error_s = (buf.len() as f32 - target_depth) / samples_per_sec;
+        self.smoothed_error_s = 0.05 * error_s + 0.95 * self.smoothed_error_s;
 
-        // Clamp ratio around baseline to prevent extreme pitch shifts
-        let resample_ratio = (self.baseline_ratio + error * 0.00001)
-            .clamp(self.baseline_ratio * 0.99, self.baseline_ratio * 1.01);
+        // Scale the rate nudge relative to baseline_ratio, clamped to ±1%
+        let adjustment = (self.smoothed_error_s * 0.05).clamp(-0.01, 0.01);
+        let resample_ratio = self.baseline_ratio * (1.0 + adjustment);
 
         for frame in data.chunks_mut(self.dest_channels) {
             // Advance position, pulling as many source frames as that crosses
@@ -232,25 +234,27 @@ impl Renderer {
                 out[1] = out[0];
             }
 
-            if let Some(tone) = tone_slot.as_mut() {
-                let sample = TONE_LEVEL * vol * tone.phase.sin();
-                out[0] += sample;
-                out[1] += sample;
-                tone.phase = (tone.phase + std::f32::consts::TAU * tone.frequency_hz / self.dest_sample_rate)
-                    % std::f32::consts::TAU;
-                tone.remaining_s -= 1.0 / self.dest_sample_rate;
-                if tone.remaining_s <= 0.0 {
-                    *tone_slot = None;
+            if let Some(tone_guard) = tone_slot.as_mut() {
+                if let Some(tone) = tone_guard.as_mut() {
+                    let sample = TONE_LEVEL * vol * tone.phase.sin();
+                    out[0] = (out[0] + sample).clamp(-1.0, 1.0);
+                    out[1] = (out[1] + sample).clamp(-1.0, 1.0);
+                    tone.phase = (tone.phase + std::f32::consts::TAU * tone.frequency_hz / self.dest_sample_rate)
+                        % std::f32::consts::TAU;
+                    tone.remaining_s -= 1.0 / self.dest_sample_rate;
+                    if tone.remaining_s <= 0.0 {
+                        **tone_guard = None;
+                    }
                 }
             }
 
             if frame.len() == 1 {
                 // Mono device: both stream channels, mixed
-                frame[0] = T::from_sample_((out[0] + out[1]) * 0.5);
+                frame[0] = T::from_sample_(((out[0] + out[1]) * 0.5).clamp(-1.0, 1.0));
             } else {
                 // Left and right repeat across any further channels
                 for (c, sample) in frame.iter_mut().enumerate() {
-                    *sample = T::from_sample_(out[c % 2]);
+                    *sample = T::from_sample_(out[c % 2].clamp(-1.0, 1.0));
                 }
             }
         }

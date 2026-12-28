@@ -4,8 +4,10 @@
 //! timestamped audio packets to all connected clients.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::net::IpAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use syncspeaker_protocol::{self as proto, AudioPacket, Message};
@@ -20,6 +22,13 @@ use crate::{read_message, FrameReader, DEFAULT_PORT, HANDSHAKE_TIMEOUT};
 /// A client that stops reading for this long is dropped, so one stalled
 /// speaker cannot hold up its own connection forever.
 const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Maximum simultaneous connections accepted by the host.
+const MAX_CONNECTIONS: usize = 64;
+
+/// Maximum failed session-code attempts allowed per IP within `AUTH_WINDOW`.
+const MAX_AUTH_FAILURES: u32 = 10;
+const AUTH_WINDOW: Duration = Duration::from_secs(60);
 
 /// Connected client information
 #[derive(Debug, Clone)]
@@ -41,7 +50,14 @@ enum Control {
     Remove(String),
 }
 
-type Controls = Arc<Mutex<HashMap<uuid::Uuid, mpsc::UnboundedSender<Control>>>>;
+type Controls = Arc<Mutex<HashMap<uuid::Uuid, (u64, mpsc::UnboundedSender<Control>)>>>;
+type AuthFailures = Arc<Mutex<HashMap<IpAddr, (u32, Instant)>>>;
+
+static NEXT_CONN_ID: AtomicU64 = AtomicU64::new(1);
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 /// Audio stream server
 pub struct StreamServer {
@@ -50,6 +66,7 @@ pub struct StreamServer {
     host_name: Option<String>,
     clients: ClientList,
     controls: Controls,
+    auth_failures: AuthFailures,
     /// Broadcast channel for sending encoded messages to all client handler tasks
     audio_tx: broadcast::Sender<Arc<Vec<u8>>>,
     /// Accept loop; aborting it also aborts every client handler it spawned
@@ -67,6 +84,7 @@ impl StreamServer {
             host_name: None,
             clients: Arc::new(Mutex::new(Vec::new())),
             controls: Arc::new(Mutex::new(HashMap::new())),
+            auth_failures: Arc::new(Mutex::new(HashMap::new())),
             audio_tx,
             accept_task: Mutex::new(None),
         }
@@ -80,22 +98,22 @@ impl StreamServer {
 
     /// Snapshot of the currently connected clients
     pub fn clients(&self) -> Vec<ConnectedClient> {
-        self.clients.lock().unwrap().clone()
+        lock(&self.clients).clone()
     }
 
     /// Send a message to one client. False if it is not connected.
     pub fn send_to(&self, device_id: uuid::Uuid, msg: &Message) -> bool {
         let Ok(encoded) = proto::encode(msg) else { return false };
-        match self.controls.lock().unwrap().get(&device_id) {
-            Some(control) => control.send(Control::Send(Arc::new(encoded))).is_ok(),
+        match lock(&self.controls).get(&device_id) {
+            Some((_, control)) => control.send(Control::Send(Arc::new(encoded))).is_ok(),
             None => false,
         }
     }
 
     /// Disconnect one client, telling it `reason`. False if it is not connected.
     pub fn remove_client(&self, device_id: uuid::Uuid, reason: &str) -> bool {
-        match self.controls.lock().unwrap().get(&device_id) {
-            Some(control) => control.send(Control::Remove(reason.to_string())).is_ok(),
+        match lock(&self.controls).get(&device_id) {
+            Some((_, control)) => control.send(Control::Remove(reason.to_string())).is_ok(),
             None => false,
         }
     }
@@ -134,6 +152,7 @@ impl StreamServer {
 
         let clients = self.clients.clone();
         let controls = self.controls.clone();
+        let auth_failures = self.auth_failures.clone();
         let audio_tx = self.audio_tx.clone();
         let join_code = self.join_code.clone();
         let host_name = self.host_name.clone();
@@ -145,15 +164,33 @@ impl StreamServer {
                 tokio::select! {
                     accepted = listener.accept() => match accepted {
                         Ok((stream, peer_addr)) => {
+                            if handlers.len() >= MAX_CONNECTIONS {
+                                warn!("Rejecting connection from {}: server at capacity ({})", peer_addr, MAX_CONNECTIONS);
+                                drop(stream);
+                                continue;
+                            }
                             info!("New connection from {}", peer_addr);
                             let clients = clients.clone();
                             let controls = controls.clone();
+                            let auth_failures = auth_failures.clone();
                             let audio_rx = audio_tx.subscribe();
                             let join_code = join_code.clone();
                             let host_name = host_name.clone();
                             handlers.spawn(async move {
                                 let peer = peer_addr.to_string();
-                                match handle_client(stream, peer.clone(), join_code, host_name, clients, controls, audio_rx).await {
+                                match handle_client(
+                                    stream,
+                                    peer_addr.ip(),
+                                    peer.clone(),
+                                    join_code,
+                                    host_name,
+                                    clients,
+                                    controls,
+                                    auth_failures,
+                                    audio_rx,
+                                )
+                                .await
+                                {
                                     Ok(()) => info!("Client {} disconnected", peer),
                                     Err(e) => warn!("Client {} dropped: {:#}", peer, e),
                                 }
@@ -169,7 +206,7 @@ impl StreamServer {
             }
         });
 
-        if let Some(previous) = self.accept_task.lock().unwrap().replace(task) {
+        if let Some(previous) = lock(&self.accept_task).replace(task) {
             previous.abort();
         }
 
@@ -178,11 +215,12 @@ impl StreamServer {
 
     /// Stop accepting connections and disconnect every client.
     pub fn stop(&self) {
-        if let Some(task) = self.accept_task.lock().unwrap().take() {
+        if let Some(task) = lock(&self.accept_task).take() {
             task.abort();
         }
-        self.clients.lock().unwrap().clear();
-        self.controls.lock().unwrap().clear();
+        lock(&self.clients).clear();
+        lock(&self.controls).clear();
+        lock(&self.auth_failures).clear();
     }
 }
 
@@ -192,20 +230,44 @@ impl Drop for StreamServer {
     }
 }
 
-/// Removes a client from the list when its handler ends, however it ends.
+/// Removes a client from the list when its handler ends, only if this handler
+/// is still the active connection for `device_id`.
 struct Registration {
     clients: ClientList,
     controls: Controls,
     device_id: uuid::Uuid,
+    conn_id: u64,
 }
 
 impl Drop for Registration {
     fn drop(&mut self) {
-        self.clients
-            .lock()
-            .unwrap()
-            .retain(|c| c.device_id != self.device_id);
-        self.controls.lock().unwrap().remove(&self.device_id);
+        let mut controls = lock(&self.controls);
+        let is_current = controls
+            .get(&self.device_id)
+            .is_some_and(|(id, _)| *id == self.conn_id);
+        if is_current {
+            controls.remove(&self.device_id);
+            lock(&self.clients).retain(|c| c.device_id != self.device_id);
+        }
+    }
+}
+
+fn is_rate_limited(auth_failures: &AuthFailures, ip: IpAddr) -> bool {
+    let mut map = lock(auth_failures);
+    let now = Instant::now();
+    map.retain(|_, (_, since)| now.duration_since(*since) < AUTH_WINDOW);
+    map.get(&ip)
+        .is_some_and(|(count, _)| *count >= MAX_AUTH_FAILURES)
+}
+
+fn record_auth_failure(auth_failures: &AuthFailures, ip: IpAddr) {
+    let mut map = lock(auth_failures);
+    let now = Instant::now();
+    let entry = map.entry(ip).or_insert((0, now));
+    if now.duration_since(entry.1) >= AUTH_WINDOW {
+        *entry = (1, now);
+    } else {
+        entry.0 = entry.0.saturating_add(1);
     }
 }
 
@@ -217,16 +279,28 @@ async fn send<W: AsyncWrite + Unpin>(writer: &mut W, bytes: &[u8]) -> Result<()>
 }
 
 /// Handle a single client connection
+#[allow(clippy::too_many_arguments)]
 async fn handle_client(
     mut stream: TcpStream,
+    peer_ip: IpAddr,
     address: String,
     join_code: String,
     host_name: Option<String>,
     clients: ClientList,
     controls: Controls,
+    auth_failures: AuthFailures,
     mut audio_rx: broadcast::Receiver<Arc<Vec<u8>>>,
 ) -> Result<()> {
     let _ = stream.set_nodelay(true);
+
+    if is_rate_limited(&auth_failures, peer_ip) {
+        let rejection = Message::Error(proto::ErrorMessage {
+            code: proto::error_codes::INVALID_CODE,
+            message: "Too many failed attempts. Please wait a minute and try again.".to_string(),
+        });
+        let _ = send(&mut stream, &proto::encode(&rejection)?).await;
+        anyhow::bail!("rate-limited peer {}", peer_ip);
+    }
 
     // Speak first, so the client knows what it reached before it sends anything.
     let welcome = Message::Welcome(proto::WelcomeMessage {
@@ -246,6 +320,8 @@ async fn handle_client(
     };
 
     if hello.join_code != join_code {
+        record_auth_failure(&auth_failures, peer_ip);
+        tokio::time::sleep(Duration::from_millis(100)).await;
         let rejection = Message::Error(proto::ErrorMessage {
             code: proto::error_codes::INVALID_CODE,
             message: "That session code does not match this host.".to_string(),
@@ -254,11 +330,13 @@ async fn handle_client(
         anyhow::bail!("wrong session code from {}", hello.device_name);
     }
 
+    let conn_id = NEXT_CONN_ID.fetch_add(1, Ordering::Relaxed);
+
     // List the client before accepting it, so that by the time its connect
     // returns the host already shows it. If accepting fails, dropping the
     // registration takes it off the list again.
     {
-        let mut list = clients.lock().unwrap();
+        let mut list = lock(&clients);
         list.retain(|c| c.device_id != hello.device_id);
         list.push(ConnectedClient {
             device_id: hello.device_id,
@@ -269,11 +347,12 @@ async fn handle_client(
         });
     }
     let (control_tx, mut control_rx) = mpsc::unbounded_channel();
-    controls.lock().unwrap().insert(hello.device_id, control_tx);
+    lock(&controls).insert(hello.device_id, (conn_id, control_tx));
     let registration = Registration {
         clients,
         controls,
         device_id: hello.device_id,
+        conn_id,
     };
 
     // Accept: tell the client what the stream looks like.
@@ -329,8 +408,11 @@ async fn handle_client(
                             });
                             send(&mut writer, &proto::encode(&response)?).await?;
                         }
+                        Message::Heartbeat(hb) => {
+                            send(&mut writer, &proto::encode(&Message::Heartbeat(hb))?).await?;
+                        }
                         Message::SpeakerReport(report) => {
-                            let mut list = registration.clients.lock().unwrap();
+                            let mut list = lock(&registration.clients);
                             if let Some(client) = list.iter_mut().find(|c| c.device_id == hello.device_id) {
                                 client.report = Some(report);
                             }

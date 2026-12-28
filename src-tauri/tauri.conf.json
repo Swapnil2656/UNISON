@@ -13,15 +13,21 @@
     "windows": [
       {
         "title": "SyncSpeaker",
-        "width": 1280,
-        "height": 820,
-        "minWidth": 1000,
-        "minHeight": 680,
-        "decorations": false
+        "width": 1240,
+        "height": 800,
+        "minWidth": 960,
+        "minHeight": 640,
+        "decorations": true,
+        "titleBarStyle": "Overlay",
+        "hiddenTitle": true,
+        "trafficLightPosition": {
+          "x": 28,
+          "y": 30
+        }
       }
     ],
     "security": {
-      "csp": null
+      "csp": "default-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; script-src 'self'"
     }
   },
   "bundle": {

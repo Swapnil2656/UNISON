@@ -6,43 +6,63 @@ export const Footer: React.FC = () => {
   const host = status?.host;
   const client = status?.client;
 
-  const label = host
+  const stateText = host
     ? host.transport && !host.transport.playing
-      ? "HOST // PAUSED"
-      : "HOST // STREAMING"
+      ? "Paused"
+      : "Streaming 48 kHz PCM"
     : client
       ? client.connected
         ? client.ready
-          ? "SPEAKER // IN SYNC"
-          : "SPEAKER // MATCHING CLOCKS"
-        : "SPEAKER // DISCONNECTED"
+          ? "Synchronized"
+          : "Matching clocks"
+        : "Disconnected"
       : status?.mode === "starting"
-        ? "STARTING…"
-        : "READY";
+        ? "Starting engine…"
+        : "Ready";
+
+  const dotColor = host
+    ? host.transport && !host.transport.playing
+      ? "bg-amber-300"
+      : "bg-emerald-300 shadow-[0_0_8px_rgba(56,229,167,0.9)]"
+    : client
+      ? client.connected
+        ? client.ready
+          ? "bg-emerald-300 shadow-[0_0_8px_rgba(56,229,167,0.9)]"
+          : "bg-amber-300"
+        : "bg-rose-400"
+      : "bg-white/40";
 
   return (
-    <footer className="fixed bottom-0 left-0 right-0 h-8 z-40 bg-ink text-paper border-t-2 border-ink px-4 flex items-center justify-between font-mono text-[11px]">
-      <div className="flex items-center gap-4">
-        <span className="font-bold text-acid">{label}</span>
+    <footer className="lg-chrome fixed bottom-3 left-[256px] right-4 h-[34px] z-30 rounded-full px-4 flex items-center justify-between text-[11px] text-white/58 tabular">
+      <div className="flex items-center gap-3 min-w-0 truncate">
+        <span className="inline-flex items-center gap-1.5 text-white/85 font-medium shrink-0">
+          <span className={`w-1.5 h-1.5 rounded-full ${dotColor}`} />
+          {stateText}
+        </span>
         {host && (
           <>
-            <span className="text-stone">|</span>
-            <span>OUT: {host.output_device}</span>
-            <span className="text-stone">|</span>
-            <span>SENT: {host.audio.packets_sent.toLocaleString()} PKTS</span>
+            <span className="text-white/20">•</span>
+            <span className="truncate">{host.output_device}</span>
+            <span className="text-white/20">•</span>
+            <span className="font-mono text-[10.5px] shrink-0">
+              {host.audio.packets_sent.toLocaleString()} pkts
+            </span>
           </>
         )}
         {client && (
           <>
-            <span className="text-stone">|</span>
-            <span>OUT: {client.output_device}</span>
-            <span className="text-stone">|</span>
-            <span>BUFFER: {client.buffer_ms.toFixed(0)} MS</span>
+            <span className="text-white/20">•</span>
+            <span className="truncate">{client.output_device}</span>
+            <span className="text-white/20">•</span>
+            <span className="font-mono text-[10.5px] shrink-0">
+              {client.buffer_ms.toFixed(0)} ms buffered
+            </span>
           </>
         )}
       </div>
-      <span className="uppercase">
-        {appInfo ? `${appInfo.device_name} // ${appInfo.platform} // v${appInfo.version}` : ""}
+
+      <span className="shrink-0 text-white/45">
+        {appInfo ? `${appInfo.device_name} · Protocol v${appInfo.protocol_version}` : ""}
       </span>
     </footer>
   );

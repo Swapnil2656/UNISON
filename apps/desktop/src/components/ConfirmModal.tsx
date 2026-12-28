@@ -5,26 +5,36 @@ import { useAppStore } from "../store/useAppStore";
 export const ConfirmModal: React.FC = () => {
   const { confirm, closeConfirm } = useAppStore();
   if (!confirm) return null;
+
   return (
-    <div className="fixed inset-0 z-50 bg-ink/60 flex items-center justify-center p-6" onClick={closeConfirm}>
+    <div
+      className="fixed inset-0 z-50 bg-black/45 backdrop-blur-lg flex items-center justify-center p-6"
+      onClick={closeConfirm}
+    >
       <div
         role="dialog"
         aria-modal="true"
-        className="bg-paper border-2 border-ink neo-shadow max-w-md w-full p-6 flex flex-col gap-4"
+        className="lg-chrome animate-modal-pop w-full max-w-[370px] rounded-[28px] p-6 flex flex-col items-center text-center gap-4"
         onClick={(e) => e.stopPropagation()}
       >
-        <div className="flex items-center gap-3">
-          <span className={`w-9 h-9 flex items-center justify-center border-2 border-ink ${confirm.destructive ? "bg-alert" : "bg-acid"}`}>
-            <AlertTriangle className={`w-5 h-5 ${confirm.destructive ? "text-white" : "text-ink"}`} />
-          </span>
-          <h2 className="font-display text-lg uppercase tracking-tight">{confirm.title}</h2>
+        <div
+          className={`w-12 h-12 rounded-2xl flex items-center justify-center ${
+            confirm.destructive ? "lg-tint-rose text-rose-200" : "lg-card text-indigo-200"
+          }`}
+        >
+          <AlertTriangle className="w-6 h-6" />
         </div>
-        <p className="font-body text-sm text-moss">{confirm.message}</p>
-        <div className="flex justify-end gap-3 pt-2">
+
+        <div className="flex flex-col gap-1.5">
+          <h2 className="text-[16px] font-semibold tracking-tight text-white">{confirm.title}</h2>
+          <p className="text-[13px] text-white/68 leading-relaxed">{confirm.message}</p>
+        </div>
+
+        <div className="grid grid-cols-2 gap-2.5 w-full pt-1">
           <button
             type="button"
             onClick={closeConfirm}
-            className="px-4 py-2 border-2 border-ink bg-white font-mono text-xs font-bold uppercase neo-shadow-sm neo-press"
+            className="lg-btn h-10 rounded-full text-[13px] font-medium"
           >
             Cancel
           </button>
@@ -34,8 +44,8 @@ export const ConfirmModal: React.FC = () => {
               closeConfirm();
               confirm.onConfirm();
             }}
-            className={`px-4 py-2 border-2 border-ink font-mono text-xs font-bold uppercase neo-shadow-sm neo-press ${
-              confirm.destructive ? "bg-alert text-white" : "bg-acid text-acid-ink"
+            className={`h-10 rounded-full text-[13px] font-semibold ${
+              confirm.destructive ? "lg-btn-danger" : "lg-btn-accent"
             }`}
           >
             {confirm.confirmLabel}

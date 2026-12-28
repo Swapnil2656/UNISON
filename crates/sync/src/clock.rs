@@ -196,11 +196,24 @@ impl ClockSync {
             return;
         }
 
-        // Linear regression of offset vs time over the last N measurements
-        let n = self.measurements.len().min(10);
-        let recent: Vec<&SyncMeasurement> = self.measurements.iter().rev().take(n).collect();
+        // Filter out high-RTT outliers using the same threshold as update_estimate
+        // so a single Wi-Fi latency spike does not falsely trigger Drifting.
+        let mut rtts: Vec<i64> = self.measurements.iter().map(|m| m.rtt_ns).collect();
+        rtts.sort_unstable();
+        let median_rtt = rtts[rtts.len() / 2];
+        let threshold = (median_rtt as f64 * 2.0).max(1_000_000.0);
 
-        if recent.len() < 2 {
+        // Linear regression of offset vs time over the last N valid measurements
+        let recent: Vec<&SyncMeasurement> = self
+            .measurements
+            .iter()
+            .rev()
+            .filter(|m| (m.rtt_ns as f64) < threshold)
+            .take(10)
+            .collect();
+
+        if recent.len() < 3 {
+            self.drift_rate_ns_per_sec = 0.0;
             return;
         }
 

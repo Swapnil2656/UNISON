@@ -186,7 +186,6 @@ cargo run -p syncspeaker-discovery --example find -- 48213
 - Audio is not encrypted, and the session code is a convenience, not a password: anyone on the same network who learns it can listen
 - A client does not reconnect by itself if the host restarts
 - Sound hardware latency is not measured; use the timing slider when devices differ
-- WAV file playback is implemented in the audio crate but not exposed in the app
 
 ## Development Roadmap
 
