@@ -201,12 +201,16 @@ impl Renderer {
         let mut tone_slot = self.handle.tone.try_lock().ok();
         let mut buf = self.handle.buffer.lock().unwrap_or_else(|e| e.into_inner());
 
-        // Hold the ring at its target depth using a low-pass filtered error
-        // in seconds so 20 ms packet bursts do not modulate pitch.
+        // Hold the ring at its target depth using a time-constant low-pass
+        // filtered error in seconds so 20 ms packet bursts do not modulate pitch,
+        // independent of the audio callback buffer size.
         let samples_per_sec = self.source_sample_rate * (self.source_channels as f32);
         let target_depth = samples_per_sec * (TARGET_RING_MS as f32 / 1000.0);
         let error_s = (buf.len() as f32 - target_depth) / samples_per_sec;
-        self.smoothed_error_s = 0.05 * error_s + 0.95 * self.smoothed_error_s;
+        let callback_frames = (data.len() / self.dest_channels) as f32;
+        let dt_s = callback_frames / self.dest_sample_rate;
+        let alpha = (1.0 - (-dt_s / 0.2).exp()).clamp(0.0, 1.0);
+        self.smoothed_error_s = alpha * error_s + (1.0 - alpha) * self.smoothed_error_s;
 
         // Scale the rate nudge relative to baseline_ratio, clamped to ±1%
         let adjustment = (self.smoothed_error_s * 0.05).clamp(-0.01, 0.01);

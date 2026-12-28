@@ -43,6 +43,10 @@ const MixerStrip: React.FC<{ client: ClientSpeakerInfo }> = ({ client }) => {
   useEffect(() => setBalance(client.balance), [client.balance]);
 
   const commitDelay = (value: number) => {
+    if (!Number.isFinite(value)) {
+      setDelay(client.delay_ms);
+      return;
+    }
     const clamped = Math.round(Math.max(-MAX_DELAY_MS, Math.min(MAX_DELAY_MS, value)) * 10) / 10;
     setDelay(clamped);
     speaker(client.id, { delay_ms: clamped });

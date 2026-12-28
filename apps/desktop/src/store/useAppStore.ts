@@ -214,35 +214,40 @@ export const useAppStore = create<AppState>((set, get) => ({
 
     if (!listenersBound) {
       listenersBound = true;
-      const registered = await Promise.all([
-        api.onStatus((status) => {
-          const was = get().status?.mode;
-          set({ status });
-          if (status.mode === "idle" && was && was !== "idle" && was !== "starting") {
-            // The session ended (stopped here, host gone, or removed)
-            set({ clients: [], hostTelemetry: null, clientTelemetry: null });
-          }
-        }),
-        api.onClients((clients) => {
-          set({ clients });
-          // Speakers that come back get the settings they had last time
-          const remembered = readJson<Record<string, Remembered>>(SPEAKERS_KEY) ?? {};
-          for (const client of clients) {
-            if (get().restored.includes(client.id)) continue;
-            set({ restored: [...get().restored, client.id] });
-            const want = remembered[client.name];
-            if (want) applySettings(client, want).catch(get().fail);
-          }
-        }),
-        api.onHostTelemetry((hostTelemetry) => set({ hostTelemetry })),
-        api.onClientTelemetry((clientTelemetry) => set({ clientTelemetry })),
-        api.onLanHost((host) => {
-          const others = get().discovered.filter((h) => h.code !== host.code);
-          set({ discovered: [...others, host] });
-        }),
-      ]);
-      unlistenFns.forEach((fn) => fn());
-      unlistenFns = registered;
+      try {
+        const registered = await Promise.all([
+          api.onStatus((status) => {
+            const was = get().status?.mode;
+            set({ status });
+            if (status.mode === "idle" && was && was !== "idle" && was !== "starting") {
+              // The session ended (stopped here, host gone, or removed)
+              set({ clients: [], hostTelemetry: null, clientTelemetry: null });
+            }
+          }),
+          api.onClients((clients) => {
+            set({ clients });
+            // Speakers that come back get the settings they had last time
+            const remembered = readJson<Record<string, Remembered>>(SPEAKERS_KEY) ?? {};
+            for (const client of clients) {
+              if (get().restored.includes(client.id)) continue;
+              set({ restored: [...get().restored, client.id] });
+              const want = remembered[client.name];
+              if (want) applySettings(client, want).catch(get().fail);
+            }
+          }),
+          api.onHostTelemetry((hostTelemetry) => set({ hostTelemetry })),
+          api.onClientTelemetry((clientTelemetry) => set({ clientTelemetry })),
+          api.onLanHost((host) => {
+            const others = get().discovered.filter((h) => h.code !== host.code);
+            set({ discovered: [...others, host] });
+          }),
+        ]);
+        unlistenFns.forEach((fn) => fn());
+        unlistenFns = registered;
+      } catch (e) {
+        listenersBound = false;
+        get().fail(e);
+      }
     }
 
     get().scan();

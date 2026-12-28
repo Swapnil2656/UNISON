@@ -23,6 +23,10 @@ use crate::{read_message, FrameReader, DEFAULT_PORT, HANDSHAKE_TIMEOUT};
 /// speaker cannot hold up its own connection forever.
 const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// How often the host sends a keepalive heartbeat to each connected client so
+/// paused or silent sessions do not hit the client's 15-second read timeout.
+const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(5);
+
 /// Maximum simultaneous connections accepted by the host.
 const MAX_CONNECTIONS: usize = 64;
 
@@ -332,10 +336,12 @@ async fn handle_client(
 
     let conn_id = NEXT_CONN_ID.fetch_add(1, Ordering::Relaxed);
 
-    // List the client before accepting it, so that by the time its connect
-    // returns the host already shows it. If accepting fails, dropping the
-    // registration takes it off the list again.
+    let (control_tx, mut control_rx) = mpsc::unbounded_channel();
+    // List the client and register its control channel together under the same
+    // lock order as Registration::drop (controls -> clients), so a concurrent
+    // stale disconnect cannot evict this newer connection.
     {
+        let mut control_map = lock(&controls);
         let mut list = lock(&clients);
         list.retain(|c| c.device_id != hello.device_id);
         list.push(ConnectedClient {
@@ -345,9 +351,8 @@ async fn handle_client(
             address: address.clone(),
             report: None,
         });
+        control_map.insert(hello.device_id, (conn_id, control_tx));
     }
-    let (control_tx, mut control_rx) = mpsc::unbounded_channel();
-    lock(&controls).insert(hello.device_id, (conn_id, control_tx));
     let registration = Registration {
         clients,
         controls,
@@ -370,9 +375,19 @@ async fn handle_client(
 
     let (mut reader, mut writer) = stream.into_split();
     let mut frames = FrameReader::new();
+    let mut heartbeat = tokio::time::interval(HEARTBEAT_INTERVAL);
+    heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // Skip the immediate first tick right after StreamInfo was sent.
+    heartbeat.tick().await;
 
     loop {
         tokio::select! {
+            _ = heartbeat.tick() => {
+                let hb = Message::Heartbeat(proto::HeartbeatMessage {
+                    timestamp: proto::now_ns(),
+                });
+                send(&mut writer, &proto::encode(&hb)?).await?;
+            }
             audio = audio_rx.recv() => match audio {
                 Ok(bytes) => send(&mut writer, &bytes).await?,
                 Err(broadcast::error::RecvError::Lagged(n)) => {
