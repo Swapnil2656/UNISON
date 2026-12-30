@@ -9,6 +9,7 @@ import type {
   ClientSpeakerInfo,
   ClientTelemetry,
   DiscoveredHostInfo,
+  EqSettings,
   HostTelemetry,
   MusicAppState,
   OutputDeviceInfo,
@@ -17,12 +18,16 @@ import type {
   Transport,
 } from "../lib/api";
 
-export type View = "engine" | "matrix" | "queue" | "telemetry";
+export type View = "engine" | "dj" | "matrix" | "queue" | "telemetry";
 export type HostTab = "sound" | "file";
 
 export interface Notice {
   kind: "error" | "info";
   text: string;
+  action?: {
+    label: string;
+    onClick: () => void | Promise<void>;
+  };
 }
 
 export interface Confirm {
@@ -131,6 +136,25 @@ export interface AppState {
   confirm: Confirm | null;
   restored: string[];
   activePreset: number | null;
+  showOnboarding: boolean;
+
+  // Audio & EQ
+  eqSettings: EqSettings;
+  localMonitor: boolean;
+  systemVolume: number;
+  systemMuted: boolean;
+
+  // Embedded YouTube player state
+  ytPlayer: {
+    active: boolean;
+    videoId: string;
+    title: string;
+    fallbackUrl: string;
+    playing: boolean;
+    positionMs: number;
+    durationMs: number;
+    embedError: string | null;
+  };
 
   init: () => Promise<void>;
   setView: (view: View) => void;
@@ -173,6 +197,7 @@ export interface AppState {
   setOutput: (device: string) => Promise<void>;
 
   addToQueue: (filePath?: string) => Promise<void>;
+  addMusicTrackToQueue: (track: api.MusicTrackInfo) => Promise<boolean>;
   removeFromQueue: (id: string) => Promise<void>;
   moveInQueue: (fromIndex: number, toIndex: number) => Promise<void>;
   queueNext: () => Promise<void>;
@@ -181,17 +206,31 @@ export interface AppState {
   queueClear: () => Promise<void>;
   refreshMusicApps: () => Promise<void>;
   controlMusicApp: (appName: string, action: "play_pause" | "next" | "prev") => Promise<void>;
+  seekMusicApp: (appName: string, positionMs: number) => Promise<void>;
   setSpeakerZone: (speakerName: string, zone: string) => void;
   setZoneMute: (zone: string, muted: boolean) => Promise<void>;
   setZoneVolume: (zone: string, volume: number) => Promise<void>;
+  setShowOnboarding: (open: boolean) => void;
+  setEqSettings: (next: EqSettings) => Promise<void>;
+  toggleLocalMonitor: () => Promise<void>;
+  refreshSystemVolume: () => Promise<void>;
+  setSystemVolume: (volume: number) => Promise<void>;
+  setSystemMuted: (muted: boolean) => Promise<void>;
+  setYtPlayer: (patch: Partial<AppState["ytPlayer"]>) => void;
+  clearYtPlayer: () => void;
 }
 
 let auditionTimer: ReturnType<typeof setInterval> | null = null;
 let unlistenFns: Array<() => void> = [];
 let listenersBound = false;
 
+const ONBOARDED_KEY = "unison.onboarded";
 const RELAY_URL_KEY = "unison.relayUrl";
 const ZONES_KEY = "unison.zones";
+const EQ_KEY = "unison.eq";
+
+const DEFAULT_EQ: EqSettings = { low_db: 0, mid_db: 0, high_db: 0, limiter_enabled: false };
+const savedEq = readJson<EqSettings>(EQ_KEY);
 
 export const useAppStore = create<AppState>((set, get) => ({
   appInfo: null,
@@ -230,6 +269,23 @@ export const useAppStore = create<AppState>((set, get) => ({
   confirm: null,
   restored: [],
   activePreset: null,
+  showOnboarding: typeof localStorage !== "undefined" ? localStorage.getItem(ONBOARDED_KEY) !== "1" : false,
+
+  eqSettings: savedEq ?? DEFAULT_EQ,
+  localMonitor: false,
+  systemVolume: 70,
+  systemMuted: false,
+
+  ytPlayer: {
+    active: false,
+    videoId: "",
+    title: "",
+    fallbackUrl: "",
+    playing: false,
+    positionMs: 0,
+    durationMs: 0,
+    embedError: null,
+  },
 
   init: async () => {
     try {
@@ -257,6 +313,7 @@ export const useAppStore = create<AppState>((set, get) => ({
             }
           }),
           api.onQueue((queue) => set({ queue })),
+          api.onLocalMonitor((localMonitor) => set({ localMonitor })),
           api.onClients((clients) => {
             set({ clients });
             // Speakers that come back get the settings they had last time
@@ -394,6 +451,8 @@ export const useAppStore = create<AppState>((set, get) => ({
         opusBitrateKbps,
         relayUrl: relayUrl.trim() || null,
       });
+      const currentEq = get().eqSettings;
+      api.setEqSettings(currentEq).catch(() => {});
       set({ status: await api.getStatus(), view: "engine" });
     } catch (e) {
       get().fail(e);
@@ -647,9 +706,22 @@ export const useAppStore = create<AppState>((set, get) => ({
       if (!path) return;
       set({ busy: "queue" });
       const queue = await api.queueAddFile(path);
-      set({ queue, notice: { kind: "info", text: "Added track to the collaborative queue." } });
+      set({ queue, notice: null });
     } catch (e) {
       get().fail(e);
+    } finally {
+      set({ busy: null });
+    }
+  },
+  addMusicTrackToQueue: async (track) => {
+    set({ busy: "queue" });
+    try {
+      const queue = await api.queueAddMusicTrack(track);
+      set({ queue, notice: null });
+      return true;
+    } catch (e) {
+      get().fail(e);
+      return false;
     } finally {
       set({ busy: null });
     }
@@ -671,6 +743,8 @@ export const useAppStore = create<AppState>((set, get) => ({
   queueNext: async () => {
     try {
       await api.queueAction({ action: "next" });
+      set({ queue: await api.getQueue() });
+      setTimeout(() => get().refreshMusicApps(), 350);
     } catch (e) {
       get().fail(e);
     }
@@ -678,6 +752,8 @@ export const useAppStore = create<AppState>((set, get) => ({
   queuePrev: async () => {
     try {
       await api.queueAction({ action: "prev" });
+      set({ queue: await api.getQueue() });
+      setTimeout(() => get().refreshMusicApps(), 350);
     } catch (e) {
       get().fail(e);
     }
@@ -685,6 +761,8 @@ export const useAppStore = create<AppState>((set, get) => ({
   queueJump: async (id) => {
     try {
       await api.queueAction({ action: "jump", id });
+      set({ queue: await api.getQueue() });
+      setTimeout(() => get().refreshMusicApps(), 350);
     } catch (e) {
       get().fail(e);
     }
@@ -712,6 +790,14 @@ export const useAppStore = create<AppState>((set, get) => ({
       get().fail(e);
     }
   },
+  seekMusicApp: async (appName, positionMs) => {
+    try {
+      await api.seekMusicApp(appName, positionMs);
+      setTimeout(() => get().refreshMusicApps(), 250);
+    } catch (e) {
+      get().fail(e);
+    }
+  },
   setSpeakerZone: (speakerName, zone) => {
     const next = { ...get().speakerZones };
     if (zone.trim()) next[speakerName] = zone.trim();
@@ -735,6 +821,95 @@ export const useAppStore = create<AppState>((set, get) => ({
       get().fail(e);
     }
   },
+  setShowOnboarding: (open) => {
+    if (!open && typeof localStorage !== "undefined") {
+      localStorage.setItem(ONBOARDED_KEY, "1");
+    }
+    set({ showOnboarding: open });
+  },
+  setEqSettings: async (next) => {
+    writeJson(EQ_KEY, next);
+    set({ eqSettings: next });
+    try {
+      const applied = await api.setEqSettings(next);
+      set({ eqSettings: applied });
+    } catch (e) {
+      get().fail(e);
+    }
+  },
+  toggleLocalMonitor: async () => {
+    const active = get().localMonitor;
+    if (get().busy === "local_monitor") return;
+    set({ busy: "local_monitor" });
+    try {
+      if (active) {
+        await api.stopLocalMonitor();
+        set({ localMonitor: false, hostTelemetry: null });
+      } else {
+        await api.startLocalMonitor(get().hostOutput || null);
+        set({ localMonitor: true, notice: null });
+      }
+    } catch (e) {
+      const text = api.errorText(e);
+      const isPermissionError = /System Audio Recording/i.test(text);
+      set({
+        localMonitor: false,
+        notice: {
+          kind: "error",
+          text,
+          action: isPermissionError
+            ? {
+                label: "Open System Settings",
+                onClick: () => {
+                  api.openAudioPrivacySettings().catch(() => {});
+                },
+              }
+            : undefined,
+        },
+      });
+    } finally {
+      if (get().busy === "local_monitor") set({ busy: null });
+    }
+  },
+  refreshSystemVolume: async () => {
+    try {
+      const res = await api.getSystemVolume();
+      if (res) set({ systemVolume: res[0], systemMuted: res[1] });
+    } catch {
+      // Ignore outside macOS
+    }
+  },
+  setSystemVolume: async (volume) => {
+    const v = Math.max(0, Math.min(100, Math.round(volume)));
+    set({ systemVolume: v, systemMuted: v === 0 ? get().systemMuted : false });
+    try {
+      await api.setSystemVolume(v);
+    } catch (e) {
+      get().fail(e);
+    }
+  },
+  setSystemMuted: async (muted) => {
+    set({ systemMuted: muted });
+    try {
+      await api.setSystemMuted(muted);
+    } catch (e) {
+      get().fail(e);
+    }
+  },
+  setYtPlayer: (patch) => set((s) => ({ ytPlayer: { ...s.ytPlayer, ...patch } })),
+  clearYtPlayer: () =>
+    set({
+      ytPlayer: {
+        active: false,
+        videoId: "",
+        title: "",
+        fallbackUrl: "",
+        playing: false,
+        positionMs: 0,
+        durationMs: 0,
+        embedError: null,
+      },
+    }),
 }));
 
 // ── Small helpers shared by the screens ──────────────────────────────────
@@ -758,3 +933,34 @@ export const spacedCode = (code: string) => {
 };
 
 export const dbLabel = (db: number) => (db <= -59.5 ? "-∞ dB" : `${db > 0 ? "+" : ""}${db.toFixed(1)} dB`);
+
+export const musicSourceLabel = (src: string) => {
+  if (src === "spotify") return "Spotify";
+  if (src === "apple_music") return "Apple Music";
+  if (src === "youtube_music") return "YT Music";
+  if (src === "upload") return "Shared";
+  if (src === "link") return "Link";
+  return src;
+};
+
+/**
+ * Pick the active macOS music app respecting the current Unison queue item so
+ * pausing Apple Music or selecting a YT Music track never snaps back to Spotify.
+ */
+export const pickActiveMusicApp = (
+  musicApps: MusicAppState[],
+  currentQueueSource?: string | null,
+): MusicAppState | null => {
+  const preferred =
+    currentQueueSource === "spotify"
+      ? "Spotify"
+      : currentQueueSource === "apple_music"
+        ? "Music"
+        : null;
+  return (
+    (preferred ? musicApps.find((a) => a.playing && a.app_name === preferred) : undefined) ??
+    musicApps.find((a) => a.playing) ??
+    (preferred ? musicApps.find((a) => a.running && a.app_name === preferred) : undefined) ??
+    (currentQueueSource && !preferred ? null : musicApps.find((a) => a.running) ?? null)
+  );
+};

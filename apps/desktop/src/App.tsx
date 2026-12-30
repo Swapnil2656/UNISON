@@ -1,111 +1,60 @@
-import React, { useEffect, useRef } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import * as api from "./lib/api";
 import { useAppStore } from "./store/useAppStore";
 import { Sidebar } from "./components/Sidebar";
-import { NoticeBanner } from "./components/NoticeBanner";
 import { ConfirmModal } from "./components/ConfirmModal";
 import { IdleModeSelector } from "./components/IdleModeSelector";
 import { HostCommandCenter } from "./components/HostCommandCenter";
 import { ClientReceiverStation } from "./components/ClientReceiverStation";
-import { PrecisionAudioMatrix } from "./components/PrecisionAudioMatrix";
+import { SoundStudioView } from "./components/SoundStudioView";
 import { QueueView } from "./components/QueueView";
 import { TelemetryView } from "./components/TelemetryView";
-
-const LiquidBackdrop: React.FC = () => {
-  const { status, hostTelemetry } = useAppStore();
-  const mode = status?.mode ?? "idle";
-  const client = status?.client;
-  const host = status?.host;
-
-  const rms = hostTelemetry?.rms_db ?? -120;
-  const energy = mode === "host" ? Math.max(0, Math.min(1, (rms + 55) / 50)) : 0;
-
-  // Deep dark obsidian canvas with subtle ambient pools for Liquid Glass refraction
-  const orb1 =
-    mode === "host"
-      ? `rgba(104, 128, 255, ${(0.18 + energy * 0.18).toFixed(3)})`
-      : mode === "client"
-        ? !client?.connected
-          ? "rgba(255, 76, 110, 0.18)"
-          : client.ready
-            ? "rgba(38, 210, 152, 0.17)"
-            : "rgba(255, 186, 58, 0.15)"
-        : "rgba(110, 120, 155, 0.14)";
-
-  const orb2 =
-    mode === "host"
-      ? `rgba(56, 198, 240, ${(0.12 + energy * 0.14).toFixed(3)})`
-      : mode === "client"
-        ? !client?.connected
-          ? "rgba(160, 58, 120, 0.12)"
-          : client.ready
-            ? "rgba(64, 150, 210, 0.13)"
-            : "rgba(110, 100, 180, 0.12)"
-        : "rgba(90, 105, 130, 0.10)";
-
-  const orb3 =
-    mode === "host"
-      ? `rgba(140, 88, 220, ${(0.12 + energy * 0.12).toFixed(3)})`
-      : mode === "client" && client?.ready
-        ? "rgba(90, 110, 190, 0.10)"
-        : "rgba(120, 110, 150, 0.08)";
-
-  const pulseScale = mode === "host" && host?.transport?.playing !== false ? 1 + energy * 0.12 : 1;
-
-  return (
-    <div
-      className="pointer-events-none fixed inset-0 overflow-hidden z-0"
-      aria-hidden="true"
-      style={{
-        background:
-          "linear-gradient(155deg, #07070a 0%, #050507 52%, #08080c 100%)",
-      }}
-    >
-      {/* Top-left subtle refraction pool */}
-      <div
-        className="absolute -top-36 -left-24 w-[620px] h-[580px] rounded-full blur-[130px] transition-all duration-700 animate-liquid-1"
-        style={{
-          background: `radial-gradient(circle, ${orb1} 0%, transparent 68%)`,
-          transform: `scale(${pulseScale})`,
-        }}
-      />
-      {/* Bottom-right subtle refraction pool */}
-      <div
-        className="absolute -bottom-44 -right-28 w-[640px] h-[600px] rounded-full blur-[140px] transition-all duration-700 animate-liquid-2"
-        style={{
-          background: `radial-gradient(circle, ${orb2} 0%, transparent 68%)`,
-        }}
-      />
-      {/* Center-right subtle prismatic pool */}
-      <div
-        className="absolute top-[24%] left-[40%] w-[500px] h-[460px] rounded-full blur-[145px] transition-all duration-700 animate-liquid-3"
-        style={{
-          background: `radial-gradient(circle, ${orb3} 0%, transparent 68%)`,
-        }}
-      />
-      {/* Subtle dark studio top sheen */}
-      <div
-        className="absolute inset-0 opacity-25"
-        style={{
-          background:
-            "radial-gradient(ellipse 75% 42% at 50% -12%, rgba(255,255,255,0.08), transparent 65%)",
-        }}
-      />
-    </div>
-  );
-};
+import { OnboardingModal } from "./components/OnboardingModal";
+import { PlayerBar } from "./components/PlayerBar";
+import { YouTubePlayerHost } from "./components/YouTubePlayerHost";
+import { HeroGraffiti } from "./components/HeroGraffiti";
+import { AmbientBottomGlow } from "./components/AmbientBottomGlow";
 
 export const App: React.FC = () => {
-  const { status, view } = useAppStore();
+  const { status, view, showOnboarding, setShowOnboarding, init } = useAppStore();
   const mode = status?.mode ?? "idle";
   const allowCloseRef = useRef(false);
+  const [sidebarOpen, setSidebarOpen] = useState(false);
+  const sidebarPinnedRef = useRef(false);
+  const closeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const openSidebar = () => {
+    if (closeTimerRef.current) {
+      clearTimeout(closeTimerRef.current);
+      closeTimerRef.current = null;
+    }
+    setSidebarOpen(true);
+  };
+
+  const scheduleCloseSidebar = () => {
+    if (sidebarPinnedRef.current) return;
+    if (closeTimerRef.current) clearTimeout(closeTimerRef.current);
+    closeTimerRef.current = setTimeout(() => {
+      if (!sidebarPinnedRef.current) setSidebarOpen(false);
+      closeTimerRef.current = null;
+    }, 160);
+  };
 
   useEffect(() => {
-    const store = useAppStore.getState();
-    store.init();
+    return () => {
+      if (closeTimerRef.current) clearTimeout(closeTimerRef.current);
+    };
+  }, []);
 
-    // Intercept native macOS red close button when a session is active
+  const contentLeft = sidebarOpen ? 220 : 64;
+
+  // Re-hydrate store on mount AND automatically after Vite HMR replaces the store module.
+  useEffect(() => {
+    init();
+  }, [init]);
+
+  useEffect(() => {
     let unlistenClose: (() => void) | undefined;
     try {
       const win = getCurrentWindow();
@@ -138,7 +87,6 @@ export const App: React.FC = () => {
       // Ignore outside Tauri runtime
     }
 
-    // Supported audio files dropped anywhere on the window
     let unlistenDrop: (() => void) | undefined;
     api
       .onFileDrop((paths) => {
@@ -151,10 +99,10 @@ export const App: React.FC = () => {
           });
           return;
         }
-        if (state.status?.mode === "idle") {
-          state.useFile(audio);
-        } else if (state.status?.mode === "host" || state.status?.mode === "client") {
+        if (state.view === "queue" || state.status?.mode === "host" || state.status?.mode === "client") {
           state.addToQueue(audio);
+        } else {
+          state.useFile(audio);
         }
       })
       .then((u) => (unlistenDrop = u))
@@ -179,13 +127,13 @@ export const App: React.FC = () => {
         if (e.key === "1") {
           e.preventDefault();
           state.setView("engine");
-        } else if (e.key === "2" && state.status?.mode === "host") {
+        } else if (e.key === "2") {
           e.preventDefault();
           state.setView("matrix");
-        } else if (e.key === "3" && (state.status?.mode === "host" || state.status?.mode === "client")) {
+        } else if (e.key === "3") {
           e.preventDefault();
           state.setView("queue");
-        } else if (e.key === "4" && (state.status?.mode === "host" || state.status?.mode === "client")) {
+        } else if (e.key === "4") {
           e.preventDefault();
           state.setView("telemetry");
         }
@@ -200,8 +148,9 @@ export const App: React.FC = () => {
   }, []);
 
   const screen = () => {
-    if (view === "matrix") return <PrecisionAudioMatrix />;
-    if (view === "queue") return <div className="px-6 py-4"><QueueView /></div>;
+    if (view === "dj") return <SoundStudioView initialTab="dj" />;
+    if (view === "matrix") return <SoundStudioView initialTab="speakers" />;
+    if (view === "queue") return <QueueView />;
     if (view === "telemetry") return <TelemetryView />;
     if (mode === "host") return <HostCommandCenter />;
     if (mode === "client") return <ClientReceiverStation />;
@@ -209,22 +158,67 @@ export const App: React.FC = () => {
   };
 
   return (
-    <div className="relative h-full w-full overflow-hidden text-white/95">
-      <LiquidBackdrop />
+    <div className="edgy-ui relative h-full w-full overflow-hidden bg-[#000000] text-white">
+      {/* Top drag band */}
+      <div data-tauri-drag-region className="fixed top-0 left-0 right-0 h-7 z-20" />
 
-      {/* Top drag band spanning window */}
-      <div data-tauri-drag-region className="fixed top-0 left-0 right-0 h-5 z-20" />
+      {/* Wireframe: collapsible icon-rail sidebar (64px icons -> 220px full labels on hover, pushes content right) */}
+      <Sidebar
+        open={sidebarOpen}
+        onMouseEnter={openSidebar}
+        onMouseLeave={scheduleCloseSidebar}
+        onPinChange={(pinned) => {
+          sidebarPinnedRef.current = pinned;
+          if (pinned) openSidebar();
+          else scheduleCloseSidebar();
+        }}
+      />
 
-      {/* Full-height scrollable content layer */}
-      <main className="fixed inset-0 left-[248px] z-10 overflow-y-auto pt-4 pb-5">
-        <NoticeBanner />
-        <div key={`${view}-${mode}`} className="animate-view-in min-h-full">
+      {/* Universal bottom-to-1/4-screen ambient glow synced to music & track banner color */}
+      <AmbientBottomGlow />
+
+      {/* Universal top ribbon visualizer: anchored full-window width so hovering the sidebar never resizes or fluctuates it */}
+      <div
+        aria-hidden="true"
+        className={`pointer-events-none fixed top-0 left-0 right-0 z-[5] overflow-hidden ${
+          view === "engine" && mode === "idle" ? "h-[232px]" : "h-[300px]"
+        }`}
+        style={
+          view !== "engine" || mode !== "idle"
+            ? {
+                WebkitMaskImage: "linear-gradient(to bottom, #000 0%, #000 72%, transparent 100%)",
+                maskImage: "linear-gradient(to bottom, #000 0%, #000 72%, transparent 100%)",
+                opacity: 0.4,
+              }
+            : undefined
+        }
+      >
+        <HeroGraffiti />
+      </div>
+
+      {/* Wireframe: right workspace shifts to make space for the sidebar, fills full width when hidden */}
+      <main
+        className={`fixed top-0 right-0 bottom-[96px] z-10 bg-transparent flex flex-col transition-[left] duration-200 ease-out ${
+          view === "engine" && mode === "idle" ? "overflow-hidden" : "overflow-y-auto"
+        }`}
+        style={{ left: contentLeft }}
+      >
+        <div
+          key={`${view === "dj" || view === "matrix" ? "sound" : view}-${mode}`}
+          className="animate-view-in flex-1 min-h-0 flex flex-col"
+        >
           {screen()}
         </div>
       </main>
 
-      <Sidebar />
+      {/* Wireframe: bottom horizontal bar shifts in sync with sidebar */}
+      <PlayerBar leftOffset={contentLeft} />
+
+      {/* Embedded YouTube Music mini-player (persists across all screens) */}
+      <YouTubePlayerHost />
+
       <ConfirmModal />
+      {showOnboarding && <OnboardingModal onClose={() => setShowOnboarding(false)} />}
     </div>
   );
 };

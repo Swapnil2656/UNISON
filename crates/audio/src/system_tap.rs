@@ -65,6 +65,20 @@ impl SystemAudioTap {
         Ok(Self { inner: imp::Tap::start(imp::Source::EverythingButThisApp)? })
     }
 
+    /// Start without muting the tapped apps (macOS uses `CATapUnmuted`).
+    /// Used to probe whether System Audio Recording permission delivers real
+    /// samples without silencing Spotify, Apple Music, or browser audio.
+    pub fn start_unmuted() -> Result<Self> {
+        #[cfg(target_os = "macos")]
+        {
+            Ok(Self { inner: imp::Tap::start_unmuted(imp::Source::EverythingButThisApp)? })
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            Self::start()
+        }
+    }
+
     /// Tap only this app's own playback (tests: needs no permission)
     #[cfg(all(test, target_os = "macos"))]
     fn start_on_this_app_only() -> Result<Self> {
@@ -170,6 +184,14 @@ mod imp {
 
     impl Tap {
         pub fn start(source: Source) -> Result<Self> {
+            Self::start_with_mute(source, CATapMuteBehavior::MutedWhenTapped)
+        }
+
+        pub fn start_unmuted(source: Source) -> Result<Self> {
+            Self::start_with_mute(source, CATapMuteBehavior::Unmuted)
+        }
+
+        fn start_with_mute(source: Source, mute_behavior: CATapMuteBehavior) -> Result<Self> {
             let (create_tap, destroy_tap) = tap_functions()
                 .context("Capturing this computer's sound needs macOS 14.2 or later")?;
 
@@ -193,10 +215,9 @@ mod imp {
                 };
                 description.setName(&NSString::from_str(SYSTEM_SOUND_DEVICE_NAME));
                 description.setPrivate(true);
-                // Silence the original while SyncSpeaker reads it: the
-                // speakers then play only the copy that is in step with the
-                // other computers.
-                description.setMuteBehavior(CATapMuteBehavior::MutedWhenTapped);
+                // Silence the original when hosting/EQing so speakers play only
+                // Unison's processed copy; use Unmuted while probing permission.
+                description.setMuteBehavior(mute_behavior);
                 description
             };
 

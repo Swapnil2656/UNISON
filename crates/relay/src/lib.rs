@@ -56,6 +56,11 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Install the `ring` crypto provider once so `wss://` (rustls 0.23) never panics.
+fn ensure_tls_provider() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+}
+
 fn valid_code(code: &str) -> bool {
     !code.is_empty() && code.len() <= 16 && code.bytes().all(|b| b.is_ascii_alphanumeric())
 }
@@ -400,6 +405,7 @@ pub async fn run_host_bridge(
     local_port: u16,
     on_connected: impl FnOnce() + Send,
 ) -> Result<()> {
+    ensure_tls_provider();
     let base = normalize_relay_url(relay_base_url)?;
     let url = format!("{base}/host/{code}");
     let (ws, _) = connect_async(&url)
@@ -526,6 +532,7 @@ impl Drop for ClientBridge {
 /// dependencies, zero webview CSP changes). Wakes sleeping free-tier relays
 /// like Render in the background while silently ignoring offline/non-101 replies.
 pub async fn prewarm_relay(relay_base_url: &str) {
+    ensure_tls_provider();
     let Ok(base) = normalize_relay_url(relay_base_url) else {
         return;
     };
@@ -594,6 +601,7 @@ pub async fn run_host_bridge_with_retry(
 /// Open an outbound WebSocket to `<relay_base_url>/join/<code>` and expose it
 /// as a local loopback TCP port for `StreamClient::connect("127.0.0.1", port, code)`.
 pub async fn open_client_bridge(relay_base_url: &str, code: &str) -> Result<ClientBridge> {
+    ensure_tls_provider();
     let base = normalize_relay_url(relay_base_url)?;
     let url = format!("{base}/join/{code}");
     let (ws, _) = connect_async(&url)
@@ -641,10 +649,10 @@ pub async fn open_client_bridge(relay_base_url: &str, code: &str) -> Result<Clie
             let _ = tcp_w.shutdown().await;
         });
 
-        let _ = tokio::select! {
+        tokio::select! {
             _ = to_ws => {}
             _ = to_tcp => {}
-        };
+        }
     });
 
     Ok(ClientBridge { local_port, task })

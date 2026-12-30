@@ -19,7 +19,7 @@ export const ConfirmModal: React.FC = () => {
       >
         <div
           className={`w-12 h-12 rounded-2xl flex items-center justify-center ${
-            confirm.destructive ? "lg-tint-rose text-rose-200" : "lg-card text-indigo-200"
+            confirm.destructive ? "lg-tint-rose text-rose-200" : "lg-card text-amber-300"
           }`}
         >
           <AlertTriangle className="w-6 h-6" />

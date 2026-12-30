@@ -242,6 +242,7 @@ pub struct AudioCapture {
     playout_delay_ns: u64,
     stats: Arc<CaptureStats>,
     gate: Option<Arc<AtomicBool>>,
+    stopping: Arc<AtomicBool>,
 }
 
 impl AudioCapture {
@@ -260,6 +261,7 @@ impl AudioCapture {
             playout_delay_ns,
             stats: Arc::new(CaptureStats::default()),
             gate: None,
+            stopping: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -330,14 +332,15 @@ impl AudioCapture {
             packetizer = packetizer.with_gate(gate.clone());
         }
 
+        self.stopping.store(false, Ordering::Release);
         let stream = match supported.sample_format() {
-            cpal::SampleFormat::F32 => build_stream::<f32>(&device, &config, packetizer),
-            cpal::SampleFormat::I16 => build_stream::<i16>(&device, &config, packetizer),
-            cpal::SampleFormat::U16 => build_stream::<u16>(&device, &config, packetizer),
-            cpal::SampleFormat::I32 => build_stream::<i32>(&device, &config, packetizer),
-            cpal::SampleFormat::I8 => build_stream::<i8>(&device, &config, packetizer),
-            cpal::SampleFormat::U8 => build_stream::<u8>(&device, &config, packetizer),
-            cpal::SampleFormat::F64 => build_stream::<f64>(&device, &config, packetizer),
+            cpal::SampleFormat::F32 => build_stream::<f32>(&device, &config, packetizer, self.stopping.clone()),
+            cpal::SampleFormat::I16 => build_stream::<i16>(&device, &config, packetizer, self.stopping.clone()),
+            cpal::SampleFormat::U16 => build_stream::<u16>(&device, &config, packetizer, self.stopping.clone()),
+            cpal::SampleFormat::I32 => build_stream::<i32>(&device, &config, packetizer, self.stopping.clone()),
+            cpal::SampleFormat::I8 => build_stream::<i8>(&device, &config, packetizer, self.stopping.clone()),
+            cpal::SampleFormat::U8 => build_stream::<u8>(&device, &config, packetizer, self.stopping.clone()),
+            cpal::SampleFormat::F64 => build_stream::<f64>(&device, &config, packetizer, self.stopping.clone()),
             other => anyhow::bail!("'{}' uses an unsupported sample format ({:?})", device_label, other),
         }
         .with_context(|| {
@@ -354,6 +357,7 @@ impl AudioCapture {
 
     /// Stop the audio input stream
     pub fn stop(&mut self) {
+        self.stopping.store(true, Ordering::Release);
         if self.stream.take().is_some() {
             info!("Audio capture stopped");
         }
@@ -370,6 +374,7 @@ fn build_stream<T>(
     device: &cpal::Device,
     config: &cpal::StreamConfig,
     mut packetizer: Packetizer,
+    stopping: Arc<AtomicBool>,
 ) -> Result<cpal::Stream, cpal::BuildStreamError>
 where
     T: cpal::SizedSample,
@@ -378,7 +383,11 @@ where
     device.build_input_stream(
         config,
         move |data: &[T], _info: &cpal::InputCallbackInfo| packetizer.push(data, now_ns()),
-        |err| error!("Audio capture error: {}", err),
+        move |err| {
+            if !stopping.load(Ordering::Acquire) {
+                error!("Audio capture error: {}", err);
+            }
+        },
         None,
     )
 }

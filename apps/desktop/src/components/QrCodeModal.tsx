@@ -79,7 +79,7 @@ export const QrCodeModal: React.FC<Props> = ({ code, address, onClose }) => {
         <button
           type="button"
           onClick={copy}
-          className="lg-btn-primary w-full h-9 rounded-full text-[12.5px] font-semibold flex items-center justify-center gap-1.5"
+          className="lg-btn-accent w-full h-9 rounded-full text-[12.5px] font-semibold flex items-center justify-center gap-1.5"
         >
           {copied ? (
             <>

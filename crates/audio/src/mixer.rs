@@ -17,7 +17,7 @@ pub fn apply_speaker_settings(samples: &mut [f32], settings: &SpeakerSettings) {
     let left_gain = (1.0 - balance).min(1.0) * gain * sign;
     let right_gain = (1.0 + balance).min(1.0) * gain * sign;
 
-    for frame in samples.chunks_exact_mut(2) {
+    for frame in samples.as_chunks_mut::<2>().0 {
         let (l, r) = (frame[0], frame[1]);
         let (l, r) = match settings.channel_mode {
             ChannelMode::Stereo => (l, r),

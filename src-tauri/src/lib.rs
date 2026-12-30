@@ -8,7 +8,10 @@ mod commands;
 mod controls;
 mod music_apps;
 mod queue;
+mod spotify;
 mod tray;
+mod youtube;
+mod yt_embed;
 
 use tracing_subscriber::EnvFilter;
 
@@ -96,13 +99,34 @@ pub fn run() {
             controls::set_client_output_mute,
             queue::get_queue,
             queue::queue_add_file,
+            queue::queue_add_music_track,
             queue::queue_remove,
             queue::queue_move,
             queue::queue_action,
             music_apps::get_music_apps_state,
             music_apps::control_music_app,
+            music_apps::seek_music_app,
+            music_apps::play_music_track,
+            music_apps::open_music_url_bg,
+            music_apps::search_apple_music_library,
+            music_apps::resolve_music_link,
+            spotify::spotify_status,
+            spotify::spotify_connect,
+            spotify::spotify_disconnect,
+            spotify::spotify_search_tracks,
+            youtube::youtube_status,
+            youtube::youtube_save_key,
+            youtube::youtube_clear_key,
+            youtube::youtube_search_tracks,
+            music_apps::get_system_volume,
+            music_apps::set_system_volume,
+            music_apps::set_system_muted,
             controls::get_eq_settings,
             controls::set_eq_settings,
+            controls::start_local_monitor,
+            controls::stop_local_monitor,
+            controls::is_local_monitor_active,
+            controls::open_audio_privacy_settings,
             calibration::acoustic_align_speaker,
         ])
         .setup(|app| {

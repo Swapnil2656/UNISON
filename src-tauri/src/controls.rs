@@ -188,23 +188,327 @@ pub fn set_master_gain(db: f32) -> Result<f32, String> {
     })
 }
 
-/// Current master 3-band EQ & soft limiter settings
-#[tauri::command]
-pub fn get_eq_settings() -> audio::EqSettings {
-    match &*lock_session() {
-        Session::Host(host) => host.pipeline.eq(),
-        _ => audio::EqSettings::default(),
+static SAVED_EQ: Mutex<audio::EqSettings> = Mutex::new(audio::EqSettings {
+    low_db: 0.0,
+    mid_db: 0.0,
+    high_db: 0.0,
+    limiter_enabled: false,
+});
+
+struct LocalMonitor {
+    pipeline: HostPipeline,
+    _stop_capture: std_mpsc::Sender<()>,
+    _stop_player: std_mpsc::Sender<()>,
+    started_at: std::time::Instant,
+}
+
+static LOCAL_MONITOR: Mutex<Option<LocalMonitor>> = Mutex::new(None);
+
+pub(crate) fn saved_eq() -> audio::EqSettings {
+    *SAVED_EQ.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+pub(crate) fn stop_local_monitor_now() {
+    let _ = LOCAL_MONITOR.lock().unwrap_or_else(|e| e.into_inner()).take();
+    stop_passive_meter_now();
+}
+
+// ─────────────────────────────────────────────────────────────────────────
+// Passive default-on unmuted FFT meter (zero muting, zero latency, no BlackHole)
+// ─────────────────────────────────────────────────────────────────────────
+
+struct PassiveStats {
+    peak_left: std::sync::atomic::AtomicU32,
+    peak_right: std::sync::atomic::AtomicU32,
+    rms: std::sync::atomic::AtomicU32,
+    has_signal: std::sync::atomic::AtomicBool,
+    spectrum: Mutex<[f32; syncspeaker_engine::SPECTRUM_BANDS]>,
+}
+
+struct PassiveMeter {
+    stats: std::sync::Arc<PassiveStats>,
+    _stop_capture: std_mpsc::Sender<()>,
+    task: tauri::async_runtime::JoinHandle<()>,
+}
+
+impl Drop for PassiveMeter {
+    fn drop(&mut self) {
+        self.task.abort();
     }
 }
 
-/// Update master 3-band EQ & soft limiter settings in real time
+static PASSIVE_METER: Mutex<Option<PassiveMeter>> = Mutex::new(None);
+static PASSIVE_LAST_TRY: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+
+fn stop_passive_meter_now() {
+    let _ = PASSIVE_METER.lock().unwrap_or_else(|e| e.into_inner()).take();
+    *PASSIVE_LAST_TRY.lock().unwrap_or_else(|e| e.into_inner()) = Some(std::time::Instant::now());
+}
+
+fn maybe_start_passive_meter() {
+    if !audio::native_system_capture_supported() || audio::builtin_capture_keeps_original_audible() {
+        return;
+    }
+    if !matches!(&*lock_session(), Session::Idle) {
+        return;
+    }
+    if LOCAL_MONITOR.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
+        return;
+    }
+    if PASSIVE_METER.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
+        return;
+    }
+    {
+        let mut last = PASSIVE_LAST_TRY.lock().unwrap_or_else(|e| e.into_inner());
+        let now = std::time::Instant::now();
+        if last.is_some_and(|t| now.duration_since(t) < Duration::from_secs(10)) {
+            return;
+        }
+        *last = Some(now);
+    }
+
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<proto::AudioPacket>();
+    let Ok((_cap_stats, stop_capture)) = crate::commands::spawn_capture_with_options(
+        crate::commands::CaptureSource::ThisComputer,
+        tx,
+        0,
+        false, // UNMUTED: never silences Spotify/Apple Music/YT Music!
+    ) else {
+        return;
+    };
+
+    let stats = std::sync::Arc::new(PassiveStats {
+        peak_left: std::sync::atomic::AtomicU32::new(0),
+        peak_right: std::sync::atomic::AtomicU32::new(0),
+        rms: std::sync::atomic::AtomicU32::new(0),
+        has_signal: std::sync::atomic::AtomicBool::new(false),
+        spectrum: Mutex::new([0.0; syncspeaker_engine::SPECTRUM_BANDS]),
+    });
+    let st = stats.clone();
+
+    let task = tauri::async_runtime::spawn(async move {
+        use std::sync::atomic::Ordering;
+        const FFT_N: usize = 1024;
+        let mut fft_ring = vec![0.0f32; FFT_N];
+        let mut fft_pos = 0usize;
+        let mut fft_filled = 0usize;
+
+        while let Some(packet) = rx.recv().await {
+            let mut pl = 0.0f32;
+            let mut pr = 0.0f32;
+            let mut sum_sq = 0.0f32;
+            let mut count = 0usize;
+            for frame in packet.samples.as_chunks::<2>().0 {
+                let l = frame[0];
+                let r = frame[1];
+                pl = pl.max(l.abs());
+                pr = pr.max(r.abs());
+                sum_sq += 0.5 * (l * l + r * r);
+                count += 1;
+                fft_ring[fft_pos] = 0.5 * (l + r);
+                fft_pos = (fft_pos + 1) % FFT_N;
+                fft_filled = (fft_filled + 1).min(FFT_N);
+            }
+            let rms = if count > 0 { (sum_sq / count as f32).sqrt() } else { 0.0 };
+            if rms > 0.0005 || pl > 0.001 || pr > 0.001 {
+                st.has_signal.store(true, Ordering::Relaxed);
+            }
+            st.peak_left.store(pl.to_bits(), Ordering::Relaxed);
+            st.peak_right.store(pr.to_bits(), Ordering::Relaxed);
+            st.rms.store(rms.to_bits(), Ordering::Relaxed);
+
+            if fft_filled == FFT_N {
+                let bands = syncspeaker_engine::compute_spectrum_32(
+                    &fft_ring,
+                    fft_pos,
+                    proto::DEFAULT_SAMPLE_RATE,
+                );
+                let mut spec = st.spectrum.lock().unwrap_or_else(|e| e.into_inner());
+                for (slot, &now) in spec.iter_mut().zip(bands.iter()) {
+                    *slot = now.max(*slot * 0.72);
+                }
+            }
+        }
+    });
+
+    *PASSIVE_METER.lock().unwrap_or_else(|e| e.into_inner()) = Some(PassiveMeter {
+        stats,
+        _stop_capture: stop_capture,
+        task,
+    });
+    tracing::info!("Default passive unmuted FFT meter started (0 ms delay, no BlackHole)");
+}
+
+/// Low playout delay for local-only EQ/FFT monitoring (no network jitter budget).
+const LOCAL_PLAYOUT_DELAY_NS: u64 = 60_000_000;
+
+/// How long to probe with an unmuted tap before concluding macOS returned silence.
+const LOCAL_PROBE_TIMEOUT: Duration = Duration::from_millis(1500);
+const LOCAL_PROBE_POLL: Duration = Duration::from_millis(50);
+
+/// Open the OS privacy pane for Screen & System Audio Recording so the user can
+/// grant permission in one click.
+#[tauri::command]
+pub fn open_audio_privacy_settings() -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg("x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture")
+            .spawn()
+            .map_err(|e| format!("Could not open System Settings: {e}"))?;
+        Ok(())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Err("System Audio Recording settings are only available on macOS.".into())
+    }
+}
+
+/// Start local-only live EQ & FFT Spectrum monitoring using this computer's
+/// system audio tap (no hosting, no network server, no room code required).
+///
+/// Safety: probes with an **unmuted** tap first so Spotify/Apple Music/browser
+/// audio is never silenced when macOS blocks System Audio Recording permission.
+#[tauri::command]
+pub async fn start_local_monitor(output_device: Option<String>) -> Result<(), String> {
+    if !matches!(&*lock_session(), Session::Idle) {
+        return Err("Already in an active session — EQ & FFT are already live.".into());
+    }
+    if !audio::native_system_capture_supported() {
+        return Err("Built-in system audio capture is not supported on this OS version.".into());
+    }
+    if audio::builtin_capture_keeps_original_audible() {
+        return Err("Local EQ/FFT monitor requires muted system capture (macOS 14.2+ / Linux).".into());
+    }
+    stop_audition_now();
+    stop_local_monitor_now();
+
+    let output_device = output_device
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let handle = audio::PlayerHandle::new();
+    // Keep local player silent during the unmuted probe so nothing doubles up,
+    // while keeping this process registered with Core Audio so the tap excludes it.
+    handle.set_volume(0.0);
+    let stop_player = spawn_player(output_device, handle.clone())?;
+
+    // Stage 1: Probe with an UNMUTED tap so music keeps playing normally.
+    let (probe_tx, _probe_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (probe_stats, stop_probe) = crate::commands::spawn_capture_with_options(
+        crate::commands::CaptureSource::ThisComputer,
+        probe_tx,
+        LOCAL_PLAYOUT_DELAY_NS,
+        false,
+    )?;
+
+    let mut heard_signal = false;
+    let deadline = std::time::Instant::now() + LOCAL_PROBE_TIMEOUT;
+    while std::time::Instant::now() < deadline {
+        if probe_stats.last_signal_ns().is_some() {
+            heard_signal = true;
+            break;
+        }
+        tokio::time::sleep(LOCAL_PROBE_POLL).await;
+    }
+
+    let probe_packets = probe_stats.packets();
+    let probe_level = probe_stats.level();
+    // Always tear down the probe tap before either failing or switching to muted mode.
+    drop(stop_probe);
+
+    if !heard_signal {
+        drop(stop_player);
+        let apps = crate::music_apps::get_music_apps_state().await;
+        let playing_app = apps.iter().find(|a| a.playing).map(|a| a.app_name.as_str());
+        tracing::warn!(
+            "Local EQ/FFT unmuted probe received silence (packets={}, peak={:.5}, playing_app={:?})",
+            probe_packets,
+            probe_level,
+            playing_app
+        );
+        if let Some(app_name) = playing_app {
+            return Err(format!(
+                "macOS blocked system audio capture while {} was playing — your music was kept playing. Open System Settings → Privacy & Security → Screen & System Audio Recording, enable Unison (or Terminal / Antigravity in dev mode), then click Enable again.",
+                app_name
+            ));
+        }
+        return Err(
+            "No system audio signal was detected (your music was kept unmuted). Play audio first — or if music is already playing in a browser, enable Unison (or Terminal / Antigravity in dev mode) in System Settings → Privacy & Security → Screen & System Audio Recording."
+                .into(),
+        );
+    }
+
+    // Brief settle so Core Audio finishes destroying the probe aggregate device
+    // before we create the muted tap with low local latency.
+    tokio::time::sleep(Duration::from_millis(60)).await;
+
+    // Stage 2: Signal verified! Switch to MutedWhenTapped at low latency (60 ms)
+    // so only the EQ'd stream plays with real-time post-EQ FFT telemetry.
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    let (_stats, stop_capture) = crate::commands::spawn_capture_with_options(
+        crate::commands::CaptureSource::ThisComputer,
+        tx,
+        LOCAL_PLAYOUT_DELAY_NS,
+        true,
+    )?;
+    let pipeline = HostPipeline::start_local(rx, handle.buffer());
+    pipeline.set_eq(saved_eq());
+    handle.set_volume(1.0);
+
+    *LOCAL_MONITOR.lock().unwrap_or_else(|e| e.into_inner()) = Some(LocalMonitor {
+        pipeline,
+        _stop_capture: stop_capture,
+        _stop_player: stop_player,
+        started_at: std::time::Instant::now(),
+    });
+    tracing::info!(
+        "Local EQ/FFT monitor started (verified live signal: packets={}, peak={:.4}, latency={} ms)",
+        probe_packets,
+        probe_level,
+        LOCAL_PLAYOUT_DELAY_NS / 1_000_000
+    );
+    Ok(())
+}
+
+/// Stop local-only live EQ & FFT monitoring and restore normal speaker routing.
+#[tauri::command]
+pub fn stop_local_monitor() {
+    stop_local_monitor_now();
+    tracing::info!("Local EQ/FFT monitor stopped");
+}
+
+/// Whether local-only live EQ & FFT monitoring is currently active.
+#[tauri::command]
+pub fn is_local_monitor_active() -> bool {
+    LOCAL_MONITOR.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+}
+
+/// Current master 3-band EQ & soft limiter settings
+#[tauri::command]
+pub fn get_eq_settings() -> audio::EqSettings {
+    if let Session::Host(host) = &*lock_session() {
+        return host.pipeline.eq();
+    }
+    if let Some(mon) = &*LOCAL_MONITOR.lock().unwrap_or_else(|e| e.into_inner()) {
+        return mon.pipeline.eq();
+    }
+    saved_eq()
+}
+
+/// Update master 3-band EQ & soft limiter settings in real time (works both
+/// while hosting AND in local-only EQ/FFT monitor mode, and persists when idle).
 #[tauri::command]
 pub fn set_eq_settings(settings: audio::EqSettings) -> Result<audio::EqSettings, String> {
     let clamped = settings.clamped();
-    with_host(|host| {
+    *SAVED_EQ.lock().unwrap_or_else(|e| e.into_inner()) = clamped;
+    if let Session::Host(host) = &*lock_session() {
         host.pipeline.set_eq(clamped);
-        Ok(clamped)
-    })
+    }
+    if let Some(mon) = &*LOCAL_MONITOR.lock().unwrap_or_else(|e| e.into_inner()) {
+        mon.pipeline.set_eq(clamped);
+    }
+    Ok(clamped)
 }
 
 // ─────────────────────────────────────────────────────────────────────────
@@ -644,6 +948,7 @@ pub struct HostTelemetry {
     pub total_samples: u64,
     pub is_playing: bool,
     pub uptime_secs: u64,
+    pub spectrum: [f32; 32],
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -676,8 +981,9 @@ fn host_telemetry(status: &AppStatus) -> Option<HostTelemetry> {
         sample_position: transport.map_or(0, |t| t.position_ms * rate / 1000),
         total_samples: transport.map_or(0, |t| t.duration_ms * rate / 1000),
         // A live capture is always "playing"; a file only when it is.
-        is_playing: transport.map_or(true, |t| t.playing),
+        is_playing: transport.is_none_or(|t| t.playing),
         uptime_secs: host.uptime_secs,
+        spectrum: host.audio.spectrum,
     })
 }
 
@@ -698,8 +1004,104 @@ fn client_telemetry(status: &AppStatus) -> Option<ClientTelemetry> {
     })
 }
 
+fn local_monitor_telemetry() -> Option<HostTelemetry> {
+    let guard = LOCAL_MONITOR.lock().unwrap_or_else(|e| e.into_inner());
+    let mon = guard.as_ref()?;
+    let audio = mon.pipeline.stats();
+    Some(HostTelemetry {
+        packets_sent: audio.packets_sent,
+        buffer_health_pct: 100.0,
+        active_sockets: 0,
+        position_ms: 0,
+        duration_ms: 0,
+        level_db_per_channel: [to_db(audio.peak_left), to_db(audio.peak_right)],
+        rms_db: to_db(audio.rms),
+        peak_db: to_db(audio.peak_left.max(audio.peak_right)),
+        sample_position: 0,
+        total_samples: 0,
+        is_playing: true,
+        uptime_secs: mon.started_at.elapsed().as_secs(),
+        spectrum: audio.spectrum,
+    })
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AudioLevelsEvent {
+    pub left_db: f32,
+    pub right_db: f32,
+    pub rms_db: f32,
+    pub spectrum: [f32; 32],
+    /// Speaker output delay in ms so visualizers hit when sound leaves the speakers.
+    pub delay_ms: u64,
+}
+
+fn current_audio_levels() -> Option<AudioLevelsEvent> {
+    if let Session::Host(host) = &*lock_session() {
+        let a = host.pipeline.stats();
+        let delay_ms = if host.source_kind == crate::commands::SourceKind::File {
+            host.file.as_ref().map_or(proto::PLAYOUT_DELAY_MS, |f| f.playout_delay_ms())
+        } else {
+            proto::PLAYOUT_DELAY_MS
+        };
+        return Some(AudioLevelsEvent {
+            left_db: to_db(a.peak_left),
+            right_db: to_db(a.peak_right),
+            rms_db: to_db(a.rms),
+            spectrum: a.spectrum,
+            delay_ms,
+        });
+    }
+    if let Some(mon) = LOCAL_MONITOR.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        let a = mon.pipeline.stats();
+        return Some(AudioLevelsEvent {
+            left_db: to_db(a.peak_left),
+            right_db: to_db(a.peak_right),
+            rms_db: to_db(a.rms),
+            spectrum: a.spectrum,
+            delay_ms: LOCAL_PLAYOUT_DELAY_NS / 1_000_000,
+        });
+    }
+    let guard = PASSIVE_METER.lock().unwrap_or_else(|e| e.into_inner());
+    let pm = guard.as_ref()?;
+    if !pm.stats.has_signal.load(std::sync::atomic::Ordering::Relaxed) {
+        return None;
+    }
+    let pl = f32::from_bits(pm.stats.peak_left.load(std::sync::atomic::Ordering::Relaxed));
+    let pr = f32::from_bits(pm.stats.peak_right.load(std::sync::atomic::Ordering::Relaxed));
+    let rms = f32::from_bits(pm.stats.rms.load(std::sync::atomic::Ordering::Relaxed));
+    let spectrum = *pm.stats.spectrum.lock().unwrap_or_else(|e| e.into_inner());
+    Some(AudioLevelsEvent {
+        left_db: to_db(pl),
+        right_db: to_db(pr),
+        rms_db: to_db(rms),
+        spectrum,
+        delay_ms: 0,
+    })
+}
+
+/// High-frequency (~60 fps) audio levels + 32-band FFT spectrum emitter.
+/// Kept separate from `status`/`clients`/`queue` (250 ms) so the UI stays light.
+fn spawn_audio_levels_emitter(app: AppHandle) {
+    tauri::async_runtime::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_millis(16));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            interval.tick().await;
+            maybe_start_passive_meter();
+            if let Some(levels) = current_audio_levels() {
+                let _ = app.emit("audio_levels", levels);
+            } else {
+                tokio::time::sleep(Duration::from_millis(84)).await;
+            }
+        }
+    });
+}
+
 /// Send the interface fresh status and telemetry four times a second
 pub fn start_events(app: AppHandle) {
+    crate::music_apps::set_app_handle(app.clone());
+    crate::yt_embed::start_server();
+    spawn_audio_levels_emitter(app.clone());
     tauri::async_runtime::spawn(async move {
         loop {
             {
@@ -708,10 +1110,15 @@ pub fn start_events(app: AppHandle) {
                     crate::queue::tick_auto_advance(host);
                 }
             }
+            crate::queue::spawn_music_queue_tick();
             let status = get_status();
+            let monitor_active = is_local_monitor_active();
+            let _ = app.emit("local_monitor", monitor_active);
             if let Some(telemetry) = host_telemetry(&status) {
                 let _ = app.emit("host_telemetry", telemetry);
                 let _ = app.emit("clients", list_clients());
+            } else if let Some(telemetry) = local_monitor_telemetry() {
+                let _ = app.emit("host_telemetry", telemetry);
             }
             if let Some(telemetry) = client_telemetry(&status) {
                 let _ = app.emit("client_telemetry", telemetry);

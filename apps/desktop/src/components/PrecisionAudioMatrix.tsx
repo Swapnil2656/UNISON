@@ -12,14 +12,14 @@ const ToggleChip: React.FC<{
   onClick: () => void;
   label: string;
   title: string;
-  tone?: "indigo" | "amber" | "rose";
-}> = ({ on, onClick, label, title, tone = "indigo" }) => {
+  tone?: "accent" | "amber" | "rose";
+}> = ({ on, onClick, label, title, tone = "accent" }) => {
   const activeCls =
     tone === "rose"
       ? "lg-tint-rose text-rose-100"
       : tone === "amber"
         ? "lg-tint-amber text-amber-100"
-        : "lg-active-pill text-white";
+        : "lg-active-pill text-black";
   return (
     <button
       type="button"
@@ -109,7 +109,7 @@ const MixerStrip: React.FC<{ client: ClientSpeakerInfo }> = ({ client }) => {
                 aria-checked={active}
                 onClick={() => speaker(client.id, { channel_mode: mode })}
                 className={`h-7 rounded-full text-[10.5px] font-semibold transition-all ${
-                  active ? "lg-active-pill text-white" : "text-white/52 hover:text-white/88 border border-transparent"
+                  active ? "lg-active-pill text-black" : "text-white/52 hover:text-white/88 border border-transparent"
                 }`}
               >
                 {mode}
@@ -184,7 +184,7 @@ const MixerStrip: React.FC<{ client: ClientSpeakerInfo }> = ({ client }) => {
           onClick={() => speaker(client.id, { solo: !client.solo })}
           label="S"
           title="Solo this speaker"
-          tone="indigo"
+          tone="accent"
         />
         <ToggleChip
           on={client.muted}
@@ -233,22 +233,17 @@ const MixerStrip: React.FC<{ client: ClientSpeakerInfo }> = ({ client }) => {
 };
 
 const EqPanel: React.FC = () => {
-  const [eq, setEq] = useState<EqSettings>({ low_db: 0, mid_db: 0, high_db: 0, limiter_enabled: false });
-
-  useEffect(() => {
-    api.getEqSettings().then(setEq).catch(() => {});
-  }, []);
+  const { status, eqSettings, setEqSettings, startHosting, busy } = useAppStore();
+  const isHost = Boolean(status?.host);
 
   const update = (patch: Partial<EqSettings>) => {
-    const next = { ...eq, ...patch };
-    setEq(next);
-    api.setEqSettings(next).then(setEq).catch(() => {});
+    setEqSettings({ ...eqSettings, ...patch });
   };
 
   const bands: Array<{ key: "low_db" | "mid_db" | "high_db"; label: string; freq: string }> = [
-    { key: "low_db", label: "Low", freq: "120 Hz" },
+    { key: "low_db", label: "Low", freq: "150 Hz" },
     { key: "mid_db", label: "Mid", freq: "1 kHz" },
-    { key: "high_db", label: "High", freq: "8 kHz" },
+    { key: "high_db", label: "High", freq: "6.5 kHz" },
   ];
 
   return (
@@ -256,15 +251,29 @@ const EqPanel: React.FC = () => {
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div>
           <div className="text-[13.5px] font-semibold text-white">Master EQ &amp; Limiter</div>
-          <div className="text-[11px] text-white/48">3-band tone shaping with transparent soft anti-clip limiting.</div>
+          <div className="text-[11px] text-white/48">
+            {isHost
+              ? "Live DSP active on broadcast and monitor output."
+              : "Host a room to hear EQ live on Spotify, Apple Music, or YouTube Music."}
+          </div>
         </div>
         <div className="flex items-center gap-2">
+          {!isHost && (
+            <button
+              type="button"
+              disabled={busy !== null}
+              onClick={startHosting}
+              className="lg-btn-emerald h-7 px-3 font-mono text-[10px] font-bold uppercase"
+            >
+              Start Host
+            </button>
+          )}
           <ToggleChip
-            on={eq.limiter_enabled}
-            onClick={() => update({ limiter_enabled: !eq.limiter_enabled })}
-            label={eq.limiter_enabled ? "Limiter On" : "Limiter Off"}
+            on={eqSettings.limiter_enabled}
+            onClick={() => update({ limiter_enabled: !eqSettings.limiter_enabled })}
+            label={eqSettings.limiter_enabled ? "Limiter On" : "Limiter Off"}
             title="Soft anti-clip limiter"
-            tone="indigo"
+            tone="accent"
           />
           <button
             type="button"
@@ -284,15 +293,15 @@ const EqPanel: React.FC = () => {
                 {label} <span className="text-white/45 font-normal">· {freq}</span>
               </span>
               <span className="font-mono text-white/80 tabular">
-                {eq[key] > 0 ? `+${eq[key].toFixed(1)}` : eq[key].toFixed(1)} dB
+                {eqSettings[key] > 0 ? `+${eqSettings[key].toFixed(1)}` : eqSettings[key].toFixed(1)} dB
               </span>
             </div>
             <input
               type="range"
-              min={-12}
-              max={12}
+              min={-15}
+              max={15}
               step={0.5}
-              value={eq[key]}
+              value={eqSettings[key]}
               onChange={(e) => update({ [key]: Number(e.target.value) })}
               className="lg-slider w-full"
             />
@@ -353,19 +362,19 @@ const ZonesPanel: React.FC = () => {
   );
 };
 
-export const PrecisionAudioMatrix: React.FC = () => {
+export const PrecisionAudioMatrix: React.FC<{ embedded?: boolean }> = ({ embedded = false }) => {
   const { status, clients, autoAlign, resetMatrix, savePreset, loadPreset, hasPreset, activePreset, ask, busy } =
     useAppStore();
   const [slot, setSlot] = useState(activePreset ?? 1);
   const host = status?.host;
 
   return (
-    <div className="max-w-[1080px] mx-auto px-6 py-5 flex flex-col gap-5">
+    <div className={`w-full ${embedded ? "border-t border-[#262626] p-5" : "px-6 pt-10 pb-6"} bg-transparent flex flex-col gap-4`}>
       <div className="flex flex-wrap items-end justify-between gap-4 px-1">
         <div>
-          <h1 className="text-[24px] font-semibold tracking-tight text-white">Speaker Matrix</h1>
-          <p className="text-[13px] text-white/58 mt-0.5">
-            Fine-tune routing, acoustic distance delay, stereo balance, and phase per speaker.
+          <h2 className="text-[20px] font-bold uppercase tracking-tight text-white">Speakers &amp; Routing</h2>
+          <p className="text-[12px] text-white/50 mt-0.5">
+            Fine-tune channels, delay trim, stereo balance, phase, zones, and presets per speaker.
           </p>
         </div>
         {host && (
@@ -396,7 +405,7 @@ export const PrecisionAudioMatrix: React.FC = () => {
                     active
                       ? "lg-btn-accent"
                       : slot === n
-                        ? "lg-active-pill text-white"
+                        ? "lg-active-pill text-black"
                         : saved
                           ? "text-white/80 hover:bg-white/[0.08]"
                           : "text-white/35 hover:bg-white/[0.06]"
@@ -448,7 +457,7 @@ export const PrecisionAudioMatrix: React.FC = () => {
         </div>
       </div>
 
-      {host && <EqPanel />}
+      {!embedded && host && <EqPanel />}
       {host && <ZonesPanel />}
 
       {!host ? (

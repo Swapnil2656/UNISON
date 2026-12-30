@@ -291,7 +291,7 @@ pub(crate) fn spawn_player(
 
 /// Where the host's sound comes from. Never a microphone.
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum CaptureSource {
+pub(crate) enum CaptureSource {
     /// Everything this computer plays, captured by the operating system
     /// itself (macOS 14.2 and later)
     ThisComputer,
@@ -356,23 +356,39 @@ fn choose_capture_source(
     }
 }
 
-/// Start capturing from `source`.
-fn spawn_capture(
+/// Start capturing from `source` with default multi-device playout delay and muted system tap.
+pub(crate) fn spawn_capture(
     source: CaptureSource,
     packet_tx: tokio::sync::mpsc::UnboundedSender<proto::AudioPacket>,
+) -> Result<(Arc<audio::CaptureStats>, std_mpsc::Sender<()>), String> {
+    spawn_capture_with_options(source, packet_tx, proto::PLAYOUT_DELAY_MS * 1_000_000, true)
+}
+
+/// Start capturing from `source` with explicit playout delay and tap mute behavior.
+pub(crate) fn spawn_capture_with_options(
+    source: CaptureSource,
+    packet_tx: tokio::sync::mpsc::UnboundedSender<proto::AudioPacket>,
+    delay_ns: u64,
+    mute_original: bool,
 ) -> Result<(Arc<audio::CaptureStats>, std_mpsc::Sender<()>), String> {
     let (ready_tx, ready_rx) = std_mpsc::channel();
     let (stop_tx, stop_rx) = std_mpsc::channel::<()>();
 
     std::thread::spawn(move || {
-        let delay_ns = proto::PLAYOUT_DELAY_MS * 1_000_000;
         // The system capture lives on this thread, next to the stream
         // reading it, and goes away after it (normal sound comes back then).
         let started = match &source {
-            CaptureSource::ThisComputer => audio::SystemAudioTap::start().and_then(|tap| {
-                let capture = tap.open_capture(delay_ns, packet_tx)?;
-                Ok((capture, Some(tap)))
-            }),
+            CaptureSource::ThisComputer => {
+                let tap_res = if mute_original {
+                    audio::SystemAudioTap::start()
+                } else {
+                    audio::SystemAudioTap::start_unmuted()
+                };
+                tap_res.and_then(|tap| {
+                    let capture = tap.open_capture(delay_ns, packet_tx)?;
+                    Ok((capture, Some(tap)))
+                })
+            }
             CaptureSource::Device(name) => {
                 let mut capture = audio::AudioCapture::new(name.clone(), delay_ns, packet_tx);
                 capture.start().map(|()| (capture, None))
@@ -521,6 +537,7 @@ pub async fn start_host(
 ) -> Result<String, String> {
     let guard = StartGuard::claim()?;
     crate::controls::stop_audition_now();
+    crate::controls::stop_local_monitor_now();
 
     let custom_code = match code.as_deref().map(str::trim).filter(|c| !c.is_empty()) {
         Some(typed) => Some(
@@ -615,7 +632,7 @@ pub async fn start_host(
     };
     let (packet_tx, packet_rx) = tokio::sync::mpsc::unbounded_channel();
     let host_id = uuid::Uuid::new_v4();
-    let mut queue = syncspeaker_engine::SessionQueue::new();
+    let mut queue = crate::queue::take_staged_queue();
     let (file, capture, stop_capture) = match (&source, &file_path) {
         (Some(source), _) => {
             let (stats, stop) = spawn_capture(source.clone(), packet_tx.clone())?;
@@ -657,6 +674,7 @@ pub async fn start_host(
         (!original_stays_audible).then(|| monitor.buffer()),
     );
     pipeline.set_opus_bitrate_kbps(opus_kbps);
+    pipeline.set_eq(crate::controls::saved_eq());
     let mixer = SpeakerMixer::start(server.clone());
 
     // Make the session findable by its code on the local network.
@@ -822,6 +840,7 @@ pub async fn join_session(
     relay_url: Option<String>,
 ) -> Result<String, String> {
     let target = discovery::parse_join_input(&input)?;
+    crate::controls::stop_local_monitor_now();
     let custom_relay = relay_url
         .as_deref()
         .map(str::trim)
@@ -838,6 +857,7 @@ pub async fn join_session(
         });
     let guard = StartGuard::claim()?;
     crate::controls::stop_audition_now();
+    crate::controls::stop_local_monitor_now();
 
     let client = Arc::new(StreamClient::new(device_name()));
     let (joined, ws_bridge) = match reach_host(&client, &target).await {
@@ -2040,7 +2060,7 @@ mod tests {
             tokio::spawn(async move {
                 let start = proto::now_ns() + proto::PLAYOUT_DELAY_MS * 1_000_000;
                 let mut tick = tokio::time::interval(Duration::from_millis(20));
-                for sequence in 0u32.. {
+                for sequence in 0u32..=u32::MAX {
                     tick.tick().await;
                     let _ = server.broadcast_audio(&proto::AudioPacket {
                         stream_id: 1,

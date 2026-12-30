@@ -10,12 +10,16 @@ use std::fs::File;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, OnceLock};
+
 use syncspeaker_audio as audio;
-use syncspeaker_engine::{sanitize_upload_filename, FilePlayer, HostQueueEntry};
+use syncspeaker_engine::{sanitize_upload_filename, FilePlayer, HostQueueEntry, SessionQueue};
 use syncspeaker_network::ClientMessage;
 use syncspeaker_protocol::{
-    self as proto, Message, QueueCommand, QueueMoveMessage, QueueRemoveMessage, QueueSnapshot,
-    TrackUploadChunk, TrackUploadEnd, TrackUploadError, TrackUploadStart,
+    self as proto, Message, QueueAddMusicMessage, QueueCommand, QueueMoveMessage,
+    QueueRemoveMessage, QueueSnapshot, TrackUploadChunk, TrackUploadEnd, TrackUploadError,
+    TrackUploadStart,
 };
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::task::JoinHandle;
@@ -46,9 +50,335 @@ pub(crate) fn broadcast_queue(host: &HostSession) {
         .broadcast_message(&Message::QueueState(host.queue.snapshot()));
 }
 
+pub(crate) fn is_music_source(source: &str) -> bool {
+    matches!(source, "spotify" | "apple_music" | "youtube_music" | "link" | "music_app")
+}
+
+fn is_allowed_music_uri(uri: &str) -> bool {
+    let u = uri.trim();
+    !u.is_empty()
+        && u.len() <= 1024
+        && (u.starts_with("spotify:") || u.starts_with("music:") || u.starts_with("https://"))
+}
+
+fn format_music_display(title: &str, artist: Option<&str>) -> String {
+    let t: String = title.trim().chars().take(200).collect();
+    match artist
+        .map(str::trim)
+        .filter(|a| !a.is_empty())
+        .map(|a| a.chars().take(120).collect::<String>())
+    {
+        Some(a) => format!("{t} — {a}"),
+        None => t,
+    }
+}
+
+#[derive(Default)]
+struct MusicQueueTracker {
+    active_item_id: Option<String>,
+    active_source: Option<String>,
+    active_uri: Option<String>,
+    launched_at: Option<std::time::Instant>,
+    seen_playing: bool,
+    last_pos_ms: u64,
+    last_dur_ms: u64,
+    last_checked_at: Option<std::time::Instant>,
+    last_advance_at: Option<std::time::Instant>,
+}
+
+fn music_tracker() -> &'static Mutex<MusicQueueTracker> {
+    static TRACKER: OnceLock<Mutex<MusicQueueTracker>> = OnceLock::new();
+    TRACKER.get_or_init(|| Mutex::new(MusicQueueTracker::default()))
+}
+
+fn record_launched_music_item(item_id: &str, source: &str, uri: &str) {
+    let mut t = music_tracker().lock().unwrap_or_else(|e| e.into_inner());
+    t.active_item_id = Some(item_id.to_string());
+    t.active_source = Some(source.to_string());
+    t.active_uri = Some(uri.to_string());
+    t.launched_at = Some(std::time::Instant::now());
+    t.seen_playing = false;
+    t.last_pos_ms = 0;
+    t.last_dur_ms = 0;
+}
+
+fn record_resolved_playback(item_id: &str, resolved: &crate::music_apps::PlayResolved) {
+    let mut t = music_tracker().lock().unwrap_or_else(|e| e.into_inner());
+    if t.active_item_id.as_deref() == Some(item_id) {
+        t.active_source = Some(resolved.source.clone());
+        t.active_uri = Some(resolved.uri.clone());
+    }
+}
+
+fn normalize_title(s: &str) -> String {
+    let base = s.split(" — ").next().unwrap_or(s);
+    let base = base.split(" - ").next().unwrap_or(base);
+    // Strip parenthetical / bracketed qualifiers like "(From ...)" or "[Remix]"
+    let mut cleaned = String::with_capacity(base.len());
+    let mut depth_p = 0usize;
+    let mut depth_b = 0usize;
+    for c in base.chars() {
+        match c {
+            '(' => depth_p += 1,
+            ')' => depth_p = depth_p.saturating_sub(1),
+            '[' => depth_b += 1,
+            ']' => depth_b = depth_b.saturating_sub(1),
+            _ if depth_p == 0 && depth_b == 0 && (c.is_alphanumeric() || c.is_whitespace()) => {
+                cleaned.push(c.to_ascii_lowercase());
+            }
+            _ => {}
+        }
+    }
+    cleaned.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+pub(crate) fn titles_match(queued_title: &str, playing_title: Option<&str>) -> bool {
+    let Some(pt) = playing_title else {
+        return false;
+    };
+    let a = normalize_title(queued_title);
+    let b = normalize_title(pt);
+    !a.is_empty() && !b.is_empty() && (a == b || b.starts_with(&a) || a.starts_with(&b))
+}
+
+static TICK_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+
+/// Single-flight wrapper so 250 ms UI events never stack overlapping osascript calls.
+pub(crate) fn spawn_music_queue_tick() {
+    if TICK_IN_FLIGHT
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
+        .is_err()
+    {
+        return;
+    }
+    tokio::task::spawn_blocking(|| {
+        let _guard = ResetFlag(&TICK_IN_FLIGHT);
+        tick_music_queue_auto_advance();
+    });
+}
+
+struct ResetFlag(&'static AtomicBool);
+impl Drop for ResetFlag {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+/// Watch Spotify / Apple Music playback and automatically advance **Unison's**
+/// queue before the player rolls into its own native queue.
+pub(crate) fn tick_music_queue_auto_advance() {
+    use std::time::{Duration, Instant};
+
+    // Poll every ~450 ms so we catch track endings BEFORE Spotify/Music gapless rollover.
+    {
+        let mut t = music_tracker().lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        if t.last_checked_at.is_some_and(|last| now.duration_since(last) < Duration::from_millis(450)) {
+            return;
+        }
+        t.last_checked_at = Some(now);
+        if t.last_advance_at.is_some_and(|last| now.duration_since(last) < Duration::from_secs(4)) {
+            return;
+        }
+    }
+
+    // Grab active queue item (Host or Local Queue) without holding the lock across osascript.
+    let active_info: Option<(bool, String, String, String, String, bool)> = {
+        let guard = lock_session();
+        match &*guard {
+            Session::Host(host) => {
+                let has_more = host.queue.len() > 1;
+                host.queue
+                    .current()
+                    .filter(|e| is_music_source(&e.item.source))
+                    .map(|e| {
+                        (
+                            true,
+                            e.item.id.clone(),
+                            e.item.title.clone(),
+                            e.item.source.clone(),
+                            e.item.file_name.clone(),
+                            has_more,
+                        )
+                    })
+            }
+            Session::Idle => {
+                let q = local_queue().lock().unwrap_or_else(|e| e.into_inner());
+                let has_more = q.len() > 1;
+                q.current()
+                    .filter(|e| is_music_source(&e.item.source))
+                    .map(|e| {
+                        (
+                            false,
+                            e.item.id.clone(),
+                            e.item.title.clone(),
+                            e.item.source.clone(),
+                            e.item.file_name.clone(),
+                            has_more,
+                        )
+                    })
+            }
+            _ => None,
+        }
+    };
+
+    let Some((is_host, item_id, item_title, source, uri, has_more)) = active_info else {
+        return;
+    };
+    if !has_more {
+        return;
+    }
+
+    // Respect the ACTUAL resolved playback backend when an Apple Music track
+    // fell back to Spotify or the embedded YouTube player.
+    let (effective_source, effective_uri) = {
+        let t = music_tracker().lock().unwrap_or_else(|e| e.into_inner());
+        if t.active_item_id.as_deref() == Some(item_id.as_str()) {
+            (
+                t.active_source.clone().unwrap_or_else(|| source.clone()),
+                t.active_uri.clone().unwrap_or_else(|| uri.clone()),
+            )
+        } else {
+            (source.clone(), uri.clone())
+        }
+    };
+
+    // Embedded YouTube player drives its own exact `ENDED` auto-advance event.
+    if effective_source == "youtube_embed" {
+        return;
+    }
+
+    // Support Spotify AND Apple Music (both library `music:track:` AND streaming `https://music.apple.com/...`).
+    let app_name = match effective_source.as_str() {
+        "spotify" => "Spotify",
+        "apple_music" => "Music",
+        _ => return,
+    };
+
+    let Some((playing, current_uri, current_title, dur_ms, pos_ms)) =
+        crate::music_apps::query_playback_brief(app_name)
+    else {
+        return;
+    };
+
+    let matches_active = current_uri.as_deref() == Some(effective_uri.as_str())
+        || titles_match(&item_title, current_title.as_deref());
+
+    let should_advance = {
+        let mut t = music_tracker().lock().unwrap_or_else(|e| e.into_inner());
+        // If user switched to a different queued item, seed tracking state.
+        if t.active_item_id.as_deref() != Some(item_id.as_str()) {
+            t.active_item_id = Some(item_id.clone());
+            t.active_source = Some(source.clone());
+            t.active_uri = Some(uri.clone());
+            t.launched_at = None;
+            t.seen_playing = playing && matches_active;
+            t.last_pos_ms = pos_ms;
+            t.last_dur_ms = dur_ms;
+            return;
+        }
+        let settled = t
+            .launched_at
+            .is_none_or(|at| Instant::now().duration_since(at) > Duration::from_secs(3));
+        if playing && matches_active {
+            t.seen_playing = true;
+            t.last_pos_ms = pos_ms;
+            t.last_dur_ms = dur_ms;
+            // Advance slightly early (~2.2 s left) so the player never rolls into its native queue.
+            dur_ms > 5_000 && pos_ms + 2_200 >= dur_ms
+        } else if t.seen_playing && settled {
+            let near_end = t.last_dur_ms > 5_000 && t.last_pos_ms + 10_000 >= t.last_dur_ms;
+            let switched_away = !matches_active;
+            near_end && (switched_away || !playing)
+        } else {
+            false
+        }
+    };
+
+    if !should_advance {
+        return;
+    }
+
+    let next_to_play: Option<(String, String, String, String, Option<HostQueueEntry>)> = if is_host {
+        let mut guard = lock_session();
+        if let Session::Host(host) = &mut *guard {
+            host.queue.next().cloned().map(|entry| {
+                let id = entry.item.id.clone();
+                let title = entry.item.title.clone();
+                let src = entry.item.source.clone();
+                let u = entry.item.file_name.clone();
+                if is_music_source(&src) {
+                    broadcast_queue(host);
+                    (id, title, src, u, None)
+                } else {
+                    (id, title, src, u, Some(entry))
+                }
+            })
+        } else {
+            None
+        }
+    } else {
+        let mut q = local_queue().lock().unwrap_or_else(|e| e.into_inner());
+        q.next().cloned().map(|entry| {
+            (
+                entry.item.id,
+                entry.item.title,
+                entry.item.source,
+                entry.item.file_name,
+                None,
+            )
+        })
+    };
+
+    if let Some((next_id, next_title, next_src, next_uri, file_entry)) = next_to_play {
+        // Always pause the finishing app FIRST (before starting the next track,
+        // even if it's on the same app) so there is zero race condition and the
+        // finishing app NEVER rolls into its own native queue.
+        crate::music_apps::pause_app_if_running(app_name);
+        {
+            let mut t = music_tracker().lock().unwrap_or_else(|e| e.into_inner());
+            t.last_advance_at = Some(Instant::now());
+        }
+        record_launched_music_item(&next_id, &next_src, &next_uri);
+        if let Some(entry) = file_entry {
+            let mut guard = lock_session();
+            if let Session::Host(host) = &mut *guard {
+                let _ = load_queue_entry(host, &entry, true);
+            }
+        } else if is_music_source(&next_src) {
+            std::thread::spawn(move || {
+                match crate::music_apps::play_track_sync(&next_src, &next_uri, &next_title) {
+                    Ok(resolved) => record_resolved_playback(&next_id, &resolved),
+                    Err(e) => tracing::warn!("Could not auto-advance queued music track: {e}"),
+                }
+            });
+        }
+    }
+}
+
 /// Switch the host's active playback to `entry`, replacing any previous file
 /// player (or stopping live capture) while keeping all connected speakers alive.
+/// Music-app entries (Spotify, Apple Music, YouTube Music) launch directly in
+/// their app so system audio capture keeps sharing them in sync.
 pub(crate) fn load_queue_entry(host: &mut HostSession, entry: &HostQueueEntry, play: bool) -> Result<(), String> {
+    if is_music_source(&entry.item.source) {
+        if play {
+            record_launched_music_item(&entry.item.id, &entry.item.source, &entry.item.file_name);
+            let item_id = entry.item.id.clone();
+            let source = entry.item.source.clone();
+            let uri = entry.item.file_name.clone();
+            let title = entry.item.title.clone();
+            std::thread::spawn(move || {
+                match crate::music_apps::play_track_sync(&source, &uri, &title) {
+                    Ok(resolved) => record_resolved_playback(&item_id, &resolved),
+                    Err(e) => tracing::warn!("Could not launch queued music track: {e}"),
+                }
+            });
+        }
+        broadcast_queue(host);
+        return Ok(());
+    }
+    crate::music_apps::emit_yt_stop();
     let delay_ns = proto::PLAYOUT_DELAY_MS * 1_000_000;
     let player = FilePlayer::start(&entry.path, host.packet_tx.clone(), delay_ns, play)
         .map_err(|e| format!("{e:#}"))?;
@@ -105,6 +435,33 @@ pub(crate) fn spawn_queue_pump(
         let mut uploads: HashMap<String, PendingUpload> = HashMap::new();
         while let Some(msg) = rx.recv().await {
             match msg.message {
+                Message::QueueAddMusic(req) => {
+                    let clean_title = req.title.trim();
+                    let clean_uri = req.uri.trim();
+                    if clean_title.is_empty() || !is_allowed_music_uri(clean_uri) {
+                        continue;
+                    }
+                    let display = format_music_display(clean_title, req.artist.as_deref());
+                    let src = if is_music_source(req.source.trim()) {
+                        req.source.trim().to_string()
+                    } else {
+                        "link".to_string()
+                    };
+                    let mut guard = lock_session();
+                    if let Session::Host(host) = &mut *guard {
+                        host.queue.add(
+                            PathBuf::new(),
+                            display,
+                            clean_uri.to_string(),
+                            req.duration_ms,
+                            msg.device_name,
+                            msg.device_id,
+                            src,
+                            false,
+                        );
+                        broadcast_queue(host);
+                    }
+                }
                 Message::QueueRemove(req) => {
                     let mut guard = lock_session();
                     if let Session::Host(host) = &mut *guard {
@@ -270,14 +627,29 @@ fn send_upload_error(device_id: Uuid, upload_id: &str, reason: String) {
 pub(crate) fn apply_queue_command(host: &mut HostSession, cmd: QueueCommand) {
     match cmd {
         QueueCommand::Next => {
-            if let Some(entry) = host.queue.next().cloned() {
+            let entry = host.queue.next().cloned().or_else(|| {
+                let first_id = host.queue.snapshot().items.first()?.id.clone();
+                host.queue.jump(&first_id).cloned()
+            });
+            if let Some(entry) = entry {
                 let _ = load_queue_entry(host, &entry, true);
             } else {
                 broadcast_queue(host);
             }
         }
         QueueCommand::Prev => {
-            if let Some(entry) = host.queue.prev().cloned() {
+            let entry = {
+                let snap = host.queue.snapshot();
+                let at_start = snap.items.len() > 1
+                    && snap.current_id.as_deref() == snap.items.first().map(|i| i.id.as_str());
+                if at_start {
+                    let last_id = snap.items.last().map(|i| i.id.clone()).unwrap_or_default();
+                    host.queue.jump(&last_id).cloned()
+                } else {
+                    host.queue.prev().cloned()
+                }
+            };
+            if let Some(entry) = entry {
                 let _ = load_queue_entry(host, &entry, true);
             } else {
                 broadcast_queue(host);
@@ -292,6 +664,7 @@ pub(crate) fn apply_queue_command(host: &mut HostSession, cmd: QueueCommand) {
         }
         QueueCommand::Clear => {
             host.queue.clear();
+            crate::music_apps::emit_yt_stop();
             if let Some(file) = &host.file {
                 file.stop();
             }
@@ -305,17 +678,116 @@ pub(crate) fn apply_queue_command(host: &mut HostSession, cmd: QueueCommand) {
 // Tauri commands (work identically for Host AND Client!)
 // ─────────────────────────────────────────────────────────────────────────
 
+/// Pre-session local queue so users can build, reorder, and edit a queue before
+/// starting or joining a room. Automatically carried into the host session.
+fn local_queue() -> &'static Mutex<SessionQueue> {
+    static LOCAL_QUEUE: OnceLock<Mutex<SessionQueue>> = OnceLock::new();
+    LOCAL_QUEUE.get_or_init(|| Mutex::new(SessionQueue::new()))
+}
+
+pub(crate) fn take_staged_queue() -> SessionQueue {
+    let mut q = local_queue().lock().unwrap_or_else(|e| e.into_inner());
+    std::mem::take(&mut *q)
+}
+
 #[tauri::command]
 pub fn get_queue() -> QueueSnapshot {
     match &*lock_session() {
         Session::Host(host) => host.queue.snapshot(),
         Session::Client(client) => client.pipeline.queue_snapshot(),
-        _ => QueueSnapshot::default(),
+        _ => local_queue().lock().unwrap_or_else(|e| e.into_inner()).snapshot(),
+    }
+}
+
+/// Add a track from Spotify, Apple Music, YouTube Music, or a pasted link to
+/// the queue (no file picker required). Works while hosting, joined as a guest
+/// (relayed to host so playback runs only on the host), OR idle.
+#[tauri::command]
+pub async fn queue_add_music_track(
+    title: String,
+    artist: Option<String>,
+    source: String,
+    uri: String,
+    duration_ms: u64,
+) -> Result<QueueSnapshot, String> {
+    let clean_title = title.trim().to_string();
+    if clean_title.is_empty() {
+        return Err("Track title cannot be empty.".into());
+    }
+    let clean_uri = uri.trim().to_string();
+    if !is_allowed_music_uri(&clean_uri) {
+        return Err("Track must have a valid Spotify, Apple Music, or https:// link.".into());
+    }
+    let display = format_music_display(&clean_title, artist.as_deref());
+    let src = if is_music_source(source.trim()) {
+        source.trim().to_string()
+    } else {
+        "link".to_string()
+    };
+
+    enum Outcome {
+        Done(QueueSnapshot),
+        SendToHost(tokio::sync::mpsc::Sender<Message>, QueueAddMusicMessage),
+    }
+
+    let outcome = {
+        let mut guard = lock_session();
+        match &mut *guard {
+            Session::Host(host) => {
+                host.queue.add(
+                    PathBuf::new(),
+                    display,
+                    clean_uri,
+                    duration_ms,
+                    device_name(),
+                    host.host_id,
+                    src,
+                    false,
+                );
+                broadcast_queue(host);
+                Outcome::Done(host.queue.snapshot())
+            }
+            Session::Client(c) => Outcome::SendToHost(
+                c.pipeline.outgoing_sender(),
+                QueueAddMusicMessage {
+                    title: clean_title,
+                    artist: artist.map(|a| a.trim().to_string()).filter(|a| !a.is_empty()),
+                    source: src,
+                    uri: clean_uri,
+                    duration_ms,
+                },
+            ),
+            _ => {
+                let mut q = local_queue().lock().unwrap_or_else(|e| e.into_inner());
+                q.add(
+                    PathBuf::new(),
+                    display,
+                    clean_uri,
+                    duration_ms,
+                    device_name(),
+                    Uuid::nil(),
+                    src,
+                    false,
+                );
+                Outcome::Done(q.snapshot())
+            }
+        }
+    };
+
+    match outcome {
+        Outcome::Done(snapshot) => Ok(snapshot),
+        Outcome::SendToHost(outgoing, msg) => {
+            outgoing
+                .send(Message::QueueAddMusic(msg))
+                .await
+                .map_err(|_| "Lost connection to host.".to_string())?;
+            Ok(get_queue())
+        }
     }
 }
 
 /// Add a local audio file to the collaborative session queue.
-/// Works whether this computer is hosting OR joined as a client!
+/// Works whether hosting, joined as a client, OR idle (staged locally).
 #[tauri::command]
 pub async fn queue_add_file(file_path: String) -> Result<QueueSnapshot, String> {
     let path = PathBuf::from(file_path.trim());
@@ -329,7 +801,7 @@ pub async fn queue_add_file(file_path: String) -> Result<QueueSnapshot, String> 
             file_name: String,
             size_bytes: u64,
         },
-        Idle,
+        Idle(QueueSnapshot),
     }
 
     let role = {
@@ -362,13 +834,25 @@ pub async fn queue_add_file(file_path: String) -> Result<QueueSnapshot, String> 
                 file_name: info.name.clone(),
                 size_bytes: info.file_size_bytes,
             },
-            _ => Role::Idle,
+            _ => {
+                let mut q = local_queue().lock().unwrap_or_else(|e| e.into_inner());
+                q.add(
+                    path.clone(),
+                    title.clone(),
+                    info.name.clone(),
+                    info.duration_ms,
+                    device_name(),
+                    Uuid::nil(),
+                    "local",
+                    false,
+                );
+                Role::Idle(q.snapshot())
+            }
         }
     };
 
     match role {
-        Role::Host(snapshot) => Ok(snapshot),
-        Role::Idle => Err("Start or join a session first to add songs to the queue.".into()),
+        Role::Host(snapshot) | Role::Idle(snapshot) => Ok(snapshot),
         Role::Client { file_name, size_bytes } => {
             if size_bytes == 0 || size_bytes > MAX_UPLOAD_BYTES {
                 return Err(format!(
@@ -454,7 +938,10 @@ pub async fn queue_remove(id: String) -> Result<(), String> {
                 return Ok(());
             }
             Session::Client(c) => c.pipeline.outgoing_sender(),
-            _ => return Err("Not in a session.".into()),
+            _ => {
+                local_queue().lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
+                return Ok(());
+            }
         }
     };
     outgoing
@@ -475,7 +962,13 @@ pub async fn queue_move(from_index: usize, to_index: usize) -> Result<(), String
                 return Ok(());
             }
             Session::Client(c) => c.pipeline.outgoing_sender(),
-            _ => return Err("Not in a session.".into()),
+            _ => {
+                local_queue()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .move_item(from_index, to_index);
+                return Ok(());
+            }
         }
     };
     outgoing
@@ -486,19 +979,107 @@ pub async fn queue_move(from_index: usize, to_index: usize) -> Result<(), String
 
 #[tauri::command]
 pub async fn queue_action(action: QueueCommand) -> Result<(), String> {
-    let outgoing = {
+    enum Outcome {
+        Done,
+        PlayMusic { item_id: String, source: String, uri: String, title: String },
+        SendToHost(tokio::sync::mpsc::Sender<Message>, QueueCommand),
+    }
+
+    let outcome = {
         let mut guard = lock_session();
         match &mut *guard {
             Session::Host(host) => {
                 apply_queue_command(host, action);
-                return Ok(());
+                Outcome::Done
             }
-            Session::Client(c) => c.pipeline.outgoing_sender(),
-            _ => return Err("Not in a session.".into()),
+            Session::Client(c) => Outcome::SendToHost(c.pipeline.outgoing_sender(), action),
+            _ => {
+                let mut q = local_queue().lock().unwrap_or_else(|e| e.into_inner());
+                let entry_to_play = match action {
+                    QueueCommand::Next => q.next().cloned().or_else(|| {
+                        let first_id = q.snapshot().items.first()?.id.clone();
+                        q.jump(&first_id).cloned()
+                    }),
+                    QueueCommand::Prev => {
+                        let snap = q.snapshot();
+                        let at_start = snap.items.len() > 1
+                            && snap.current_id.as_deref() == snap.items.first().map(|i| i.id.as_str());
+                        if at_start {
+                            let last_id = snap.items.last().map(|i| i.id.clone()).unwrap_or_default();
+                            q.jump(&last_id).cloned()
+                        } else {
+                            q.prev().cloned()
+                        }
+                    }
+                    QueueCommand::Jump { id } => q.jump(&id).cloned(),
+                    QueueCommand::Clear => {
+                        q.clear();
+                        crate::music_apps::emit_yt_stop();
+                        None
+                    }
+                };
+                if let Some(entry) = entry_to_play {
+                    if is_music_source(&entry.item.source) {
+                        record_launched_music_item(&entry.item.id, &entry.item.source, &entry.item.file_name);
+                        Outcome::PlayMusic {
+                            item_id: entry.item.id,
+                            source: entry.item.source,
+                            uri: entry.item.file_name,
+                            title: entry.item.title,
+                        }
+                    } else {
+                        Outcome::Done
+                    }
+                } else {
+                    Outcome::Done
+                }
+            }
         }
     };
-    outgoing
-        .send(Message::QueueAction(action))
-        .await
-        .map_err(|_| "Lost connection to host.".to_string())
+
+    match outcome {
+        Outcome::Done => Ok(()),
+        Outcome::PlayMusic { item_id, source, uri, title } => {
+            tracing::info!("Queue action launching music track: source={source} uri={uri} title={title}");
+            let resolved = tokio::task::spawn_blocking(move || {
+                crate::music_apps::play_track_sync(&source, &uri, &title)
+            })
+            .await
+            .map_err(|e| format!("Failed to launch track: {e}"))??;
+            record_resolved_playback(&item_id, &resolved);
+            Ok(())
+        }
+        Outcome::SendToHost(outgoing, action) => outgoing
+            .send(Message::QueueAction(action))
+            .await
+            .map_err(|_| "Lost connection to host.".to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{normalize_title, titles_match};
+
+    #[test]
+    fn normalize_title_strips_artist_and_qualifiers() {
+        assert_eq!(normalize_title("Cradles — Sub Urban"), "cradles");
+        assert_eq!(
+            normalize_title("Nazar Lag Jayegi (From \"Nazar Lag Jayegi\") - Millind Gaba"),
+            "nazar lag jayegi"
+        );
+        assert_eq!(normalize_title("Suzume [feat. Toaka]"), "suzume");
+        assert_eq!(normalize_title("Kesariya (From Brahmastra)"), "kesariya");
+    }
+
+    #[test]
+    fn titles_match_across_platforms() {
+        assert!(titles_match("Cradles — Sub Urban", Some("Cradles")));
+        assert!(titles_match(
+            "Kesariya — Pritam",
+            Some("Kesariya (From \"Brahmastra\")")
+        ));
+        assert!(titles_match("Suzume [Official Audio]", Some("Suzume — RADWIMPS")));
+        assert!(!titles_match("Cradles — Sub Urban", Some("Suzume")));
+        assert!(!titles_match("Cradles", None));
+    }
 }

@@ -34,6 +34,7 @@ pub enum MessageType {
     TrackUploadChunk = 0x45,
     TrackUploadEnd = 0x46,
     TrackUploadError = 0x47,
+    QueueAddMusic = 0x48,
     KeyExchange = 0x50,
     EncryptedFrame = 0x51,
     Error = 0xFF,
@@ -67,6 +68,7 @@ impl MessageType {
             0x45 => Some(Self::TrackUploadChunk),
             0x46 => Some(Self::TrackUploadEnd),
             0x47 => Some(Self::TrackUploadError),
+            0x48 => Some(Self::QueueAddMusic),
             0x50 => Some(Self::KeyExchange),
             0x51 => Some(Self::EncryptedFrame),
             0xFF => Some(Self::Error),
@@ -348,6 +350,17 @@ pub struct QueueSnapshot {
     pub current_id: Option<String>,
 }
 
+/// Add a streaming track (Spotify, Apple Music, YouTube Music, or link) from
+/// a room guest to the host's collaborative queue. Playback runs only on the host.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct QueueAddMusicMessage {
+    pub title: String,
+    pub artist: Option<String>,
+    pub source: String,
+    pub uri: String,
+    pub duration_ms: u64,
+}
+
 /// Remove a track from the collaborative queue
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct QueueRemoveMessage {
@@ -432,6 +445,7 @@ pub enum Message {
     Heartbeat(HeartbeatMessage),
     Disconnect,
     QueueState(QueueSnapshot),
+    QueueAddMusic(QueueAddMusicMessage),
     QueueRemove(QueueRemoveMessage),
     QueueMove(QueueMoveMessage),
     QueueAction(QueueCommand),
@@ -465,6 +479,7 @@ impl Message {
             Message::Heartbeat(_) => MessageType::Heartbeat,
             Message::Disconnect => MessageType::Disconnect,
             Message::QueueState(_) => MessageType::QueueState,
+            Message::QueueAddMusic(_) => MessageType::QueueAddMusic,
             Message::QueueRemove(_) => MessageType::QueueRemove,
             Message::QueueMove(_) => MessageType::QueueMove,
             Message::QueueAction(_) => MessageType::QueueAction,

@@ -65,7 +65,7 @@ export const TelemetryView: React.FC = () => {
   const client = status?.client;
 
   return (
-    <div className="max-w-[1040px] mx-auto px-6 py-5 flex flex-col gap-5">
+    <div className="w-full px-6 pt-10 pb-6 bg-transparent flex-1 flex flex-col gap-4">
       <div className="px-1">
         <h1 className="text-[24px] font-semibold tracking-tight text-white">Network Telemetry</h1>
         <p className="text-[13px] text-white/58 mt-0.5">

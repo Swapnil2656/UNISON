@@ -66,7 +66,7 @@ pub fn release_due(
             let late_ms = (late_ns / 1_000_000) as usize;
             let lead_ms = TARGET_RING_MS.saturating_sub(late_ms);
             let lead_samples = lead_ms * samples_per_ms / channels as usize * channels as usize;
-            ring.extend(std::iter::repeat(0.0).take(lead_samples));
+            ring.extend(std::iter::repeat_n(0.0, lead_samples));
         }
 
         shape(&mut packet.samples);
@@ -202,7 +202,7 @@ mod tests {
     #[test]
     fn runaway_ring_is_trimmed_back_to_target() {
         let mut jb = buffer_with(0..1);
-        let mut ring: VecDeque<f32> = std::iter::repeat(9.0).take(300 * 96).collect();
+        let mut ring: VecDeque<f32> = std::iter::repeat_n(9.0, 300 * 96).collect();
         release(&mut jb, &mut ring, T0);
         assert_eq!(ring.len(), TARGET_SAMPLES);
         // What survives is the newest audio.

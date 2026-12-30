@@ -259,7 +259,7 @@ async fn scanning_reports_nothing_when_no_host_has_the_code() {
 async fn second_host_on_the_same_port_gets_a_clear_error() {
     let (_server, port) = start_server().await;
     let second = StreamServer::new(Some(port), CODE);
-    let err = second.start().await.err().expect("port is taken");
+    let err = second.start().await.expect_err("port is taken");
     assert!(format!("{err:#}").contains("already in use"), "{err:#}");
 }
 

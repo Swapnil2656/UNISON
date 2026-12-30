@@ -172,6 +172,11 @@ fn encode_payload(msg: &Message) -> Result<Vec<u8>, ProtocolError> {
                 .map_err(|e| ProtocolError::InvalidPayload(e.to_string()))?;
             buf.write_all(&json)?;
         }
+        Message::QueueAddMusic(m) => {
+            let json = serde_json::to_vec(m)
+                .map_err(|e| ProtocolError::InvalidPayload(e.to_string()))?;
+            buf.write_all(&json)?;
+        }
         Message::QueueRemove(r) => {
             let json = serde_json::to_vec(r)
                 .map_err(|e| ProtocolError::InvalidPayload(e.to_string()))?;
@@ -306,7 +311,7 @@ fn decode_payload(msg_type: MessageType, payload: &[u8]) -> Result<Message, Prot
             let sequence = cursor.read_u32::<LittleEndian>()?;
             let timestamp = cursor.read_u64::<LittleEndian>()?;
             let sample_bytes = cursor.read_u32::<LittleEndian>()? as usize;
-            if sample_bytes % 4 != 0 {
+            if !sample_bytes.is_multiple_of(4) {
                 return Err(ProtocolError::InvalidPayload(
                     "sample_bytes must be a multiple of 4".into(),
                 ));
@@ -403,6 +408,11 @@ fn decode_payload(msg_type: MessageType, payload: &[u8]) -> Result<Message, Prot
             let q: QueueSnapshot = serde_json::from_slice(payload)
                 .map_err(|e| ProtocolError::InvalidPayload(e.to_string()))?;
             Ok(Message::QueueState(q))
+        }
+        MessageType::QueueAddMusic => {
+            let m: QueueAddMusicMessage = serde_json::from_slice(payload)
+                .map_err(|e| ProtocolError::InvalidPayload(e.to_string()))?;
+            Ok(Message::QueueAddMusic(m))
         }
         MessageType::QueueRemove => {
             let r: QueueRemoveMessage = serde_json::from_slice(payload)
@@ -717,6 +727,19 @@ mod tests {
         match decoded {
             Message::QueueAction(c) => assert_eq!(c, cmd),
             _ => panic!("Expected QueueAction"),
+        }
+
+        let add_music = QueueAddMusicMessage {
+            title: "Cradles".into(),
+            artist: Some("Sub Urban".into()),
+            source: "spotify".into(),
+            uri: "spotify:track:12345".into(),
+            duration_ms: 209_000,
+        };
+        let (decoded, _) = decode(&encode(&Message::QueueAddMusic(add_music.clone())).unwrap()).unwrap();
+        match decoded {
+            Message::QueueAddMusic(m) => assert_eq!(m, add_music),
+            _ => panic!("Expected QueueAddMusic"),
         }
 
         let chunk = TrackUploadChunk {

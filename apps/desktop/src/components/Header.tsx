@@ -11,15 +11,15 @@ export const Header: React.FC = () => {
 
   const title =
     view === "matrix"
-      ? "Speaker Matrix"
+      ? "Speakers"
       : view === "queue"
-        ? "Queue & Music"
+        ? "Song Queue"
         : view === "telemetry"
-          ? "Network Telemetry"
+          ? "Health"
           : mode === "host"
-            ? "Now Hosting"
+            ? "Live Room"
             : mode === "client"
-              ? status?.client?.host_name ?? "Speaker"
+              ? status?.client?.host_name ?? "Listening"
               : "Unison";
 
   const badge =
@@ -32,7 +32,7 @@ export const Header: React.FC = () => {
             ? { dot: "bg-emerald-300 shadow-[0_0_8px_rgba(56,229,167,0.9)]", text: "In Sync", cls: "lg-tint-emerald text-emerald-100" }
             : { dot: "bg-amber-300 animate-pulse", text: "Syncing", cls: "lg-tint-amber text-amber-100" }
         : mode === "starting"
-          ? { dot: "bg-indigo-300 animate-pulse", text: "Starting…", cls: "lg-card text-indigo-100" }
+          ? { dot: "bg-amber-300 animate-pulse", text: "Starting…", cls: "lg-card text-amber-100" }
           : null;
 
   const activeCode = status?.host?.code ?? status?.client?.code;
@@ -96,7 +96,7 @@ export const Header: React.FC = () => {
                 </>
               ) : (
                 <>
-                  <Radio className="w-3.5 h-3.5 text-cyan-200" />
+                  <Radio className="w-3.5 h-3.5 text-amber-300" />
                   <span className="text-white/60">Code</span>
                   <span className="font-mono font-semibold text-white tracking-wider">{spacedCode(activeCode)}</span>
                   <Copy className="w-3 h-3 text-white/55 ml-0.5" />

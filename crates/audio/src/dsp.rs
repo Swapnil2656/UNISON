@@ -30,7 +30,7 @@ impl Default for EqSettings {
 
 impl EqSettings {
     pub fn clamped(self) -> Self {
-        let clamp = |v: f32| if v.is_finite() { v.clamp(-12.0, 12.0) } else { 0.0 };
+        let clamp = |v: f32| if v.is_finite() { v.clamp(-15.0, 15.0) } else { 0.0 };
         Self {
             low_db: clamp(self.low_db),
             mid_db: clamp(self.mid_db),
@@ -195,9 +195,12 @@ impl StereoEq {
         }
         self.settings = next;
         for ch in 0..2 {
-            self.low[ch].set_low_shelf(self.sample_rate, 120.0, next.low_db);
-            self.mid[ch].set_peaking(self.sample_rate, 1_000.0, 1.0, next.mid_db);
-            self.high[ch].set_high_shelf(self.sample_rate, 8_000.0, next.high_db);
+            // Tuned so laptop and portable speakers clearly respond:
+            // 150 Hz low shelf (audibly adds punch even on small drivers),
+            // 1 kHz presence mid (Q=0.9), and 6.5 kHz crisp air/treble shelf.
+            self.low[ch].set_low_shelf(self.sample_rate, 150.0, next.low_db);
+            self.mid[ch].set_peaking(self.sample_rate, 1_000.0, 0.9, next.mid_db);
+            self.high[ch].set_high_shelf(self.sample_rate, 6_500.0, next.high_db);
         }
     }
 
@@ -208,9 +211,9 @@ impl StereoEq {
         if !run_eq && !run_limiter {
             return;
         }
-        for frame in samples.chunks_exact_mut(2) {
-            for ch in 0..2 {
-                let mut s = frame[ch];
+        for frame in samples.as_chunks_mut::<2>().0 {
+            for (ch, sample) in frame.iter_mut().enumerate() {
+                let mut s = *sample;
                 if run_eq {
                     s = self.low[ch].process(s);
                     s = self.mid[ch].process(s);
@@ -219,7 +222,7 @@ impl StereoEq {
                 if run_limiter {
                     s = soft_limit(s);
                 }
-                frame[ch] = s;
+                *sample = s;
             }
         }
     }

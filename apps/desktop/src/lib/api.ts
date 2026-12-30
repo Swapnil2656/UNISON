@@ -74,6 +74,16 @@ export interface MusicAppState {
   album: string | null;
   duration_ms: number | null;
   position_ms: number | null;
+  artwork_url: string | null;
+  track_uri?: string | null;
+}
+
+export interface MusicTrackInfo {
+  title: string;
+  artist?: string | null;
+  source: string;
+  uri: string;
+  duration_ms: number;
 }
 
 export interface EqSettings {
@@ -241,6 +251,7 @@ export interface HostTelemetry {
   total_samples: number;
   is_playing: boolean;
   uptime_secs: number;
+  spectrum: number[];
 }
 
 export interface ClientTelemetry {
@@ -351,11 +362,30 @@ export const onLanHost = (handler: (host: DiscoveredHostInfo) => void) =>
   listen<DiscoveredHostInfo>("lan_host", (e) => handler(e.payload));
 export const onQueue = (handler: (queue: QueueSnapshot) => void) =>
   listen<QueueSnapshot>("queue", (e) => handler(e.payload));
+export interface YtPlayPayload {
+  video_id: string;
+  title: string;
+  fallback_url: string;
+}
+
+export const onLocalMonitor = (handler: (active: boolean) => void) =>
+  listen<boolean>("local_monitor", (e) => handler(e.payload));
+export const onYtPlay = (handler: (payload: YtPlayPayload) => void) =>
+  listen<YtPlayPayload>("yt_play", (e) => handler(e.payload));
+export const onYtStop = (handler: () => void) => listen<void>("yt_stop", () => handler());
 
 // ── Collaborative queue & music apps ─────────────────────────────────────
 
 export const getQueue = () => invoke<QueueSnapshot>("get_queue");
 export const queueAddFile = (filePath: string) => invoke<QueueSnapshot>("queue_add_file", { filePath });
+export const queueAddMusicTrack = (track: MusicTrackInfo) =>
+  invoke<QueueSnapshot>("queue_add_music_track", {
+    title: track.title,
+    artist: track.artist ?? null,
+    source: track.source,
+    uri: track.uri,
+    durationMs: track.duration_ms,
+  });
 export const queueRemove = (id: string) => invoke<void>("queue_remove", { id });
 export const queueMove = (fromIndex: number, toIndex: number) =>
   invoke<void>("queue_move", { fromIndex, toIndex });
@@ -364,9 +394,51 @@ export const queueAction = (action: QueueCommand) => invoke<void>("queue_action"
 export const getMusicAppsState = () => invoke<MusicAppState[]>("get_music_apps_state");
 export const controlMusicApp = (appName: string, action: "play_pause" | "next" | "prev") =>
   invoke<void>("control_music_app", { appName, action });
+export const seekMusicApp = (appName: string, positionMs: number) =>
+  invoke<void>("seek_music_app", { appName, positionMs: Math.max(0, Math.round(positionMs)) });
+export const playMusicTrack = (source: string, uri: string, title?: string) =>
+  invoke<void>("play_music_track", { source, uri, title: title ?? null });
+export const openMusicUrlBg = (url: string) => invoke<void>("open_music_url_bg", { url });
+export const searchAppleMusicLibrary = (query: string) =>
+  invoke<MusicTrackInfo[]>("search_apple_music_library", { query });
+export const resolveMusicLink = (url: string) => invoke<MusicTrackInfo>("resolve_music_link", { url });
+
+export interface SpotifyAuthStatus {
+  connected: boolean;
+  client_id: string;
+  redirect_uri: string;
+}
+
+export const spotifyStatus = () => invoke<SpotifyAuthStatus>("spotify_status");
+export const spotifyConnect = (clientId: string) =>
+  invoke<SpotifyAuthStatus>("spotify_connect", { clientId });
+export const spotifyDisconnect = () => invoke<SpotifyAuthStatus>("spotify_disconnect");
+export const spotifySearchTracks = (query: string) =>
+  invoke<MusicTrackInfo[]>("spotify_search_tracks", { query });
+
+export interface YoutubeAuthStatus {
+  configured: boolean;
+  key_preview: string;
+}
+
+export const youtubeStatus = () => invoke<YoutubeAuthStatus>("youtube_status");
+export const youtubeSaveKey = (apiKey: string) =>
+  invoke<YoutubeAuthStatus>("youtube_save_key", { apiKey });
+export const youtubeClearKey = () => invoke<YoutubeAuthStatus>("youtube_clear_key");
+export const youtubeSearchTracks = (query: string) =>
+  invoke<MusicTrackInfo[]>("youtube_search_tracks", { query });
+export const getSystemVolume = () => invoke<[number, boolean] | null>("get_system_volume");
+export const setSystemVolume = (volume: number) =>
+  invoke<void>("set_system_volume", { volume: Math.max(0, Math.min(100, Math.round(volume))) });
+export const setSystemMuted = (muted: boolean) => invoke<void>("set_system_muted", { muted });
 
 export const getEqSettings = () => invoke<EqSettings>("get_eq_settings");
 export const setEqSettings = (settings: EqSettings) => invoke<EqSettings>("set_eq_settings", { settings });
+export const startLocalMonitor = (outputDevice: string | null = null) =>
+  invoke<void>("start_local_monitor", { outputDevice });
+export const stopLocalMonitor = () => invoke<void>("stop_local_monitor");
+export const isLocalMonitorActive = () => invoke<boolean>("is_local_monitor_active");
+export const openAudioPrivacySettings = () => invoke<void>("open_audio_privacy_settings");
 export const acousticAlignSpeaker = (clientId: string) =>
   invoke<AcousticAlignResult>("acoustic_align_speaker", { clientId });
 

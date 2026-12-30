@@ -537,7 +537,8 @@ async fn handle_client(
                             }
                         }
                         Message::Disconnect => return Ok(()),
-                        other @ (Message::QueueRemove(_)
+                        other @ (Message::QueueAddMusic(_)
+                        | Message::QueueRemove(_)
                         | Message::QueueMove(_)
                         | Message::QueueAction(_)
                         | Message::TrackUploadStart(_)

@@ -34,7 +34,7 @@ const MetricCard: React.FC<{
             className={`h-full rounded-full transition-all duration-300 ${
               accent === "rose"
                 ? "bg-rose-400"
-                : "bg-gradient-to-r from-emerald-400 to-cyan-300 shadow-[0_0_10px_rgba(56,229,167,0.65)]"
+                : "bg-gradient-to-r from-emerald-500 to-lime-400 shadow-[0_0_10px_rgba(48,209,88,0.65)]"
             }`}
             style={{ width: `${Math.max(0, Math.min(100, fillPct))}%` }}
           />
@@ -97,7 +97,7 @@ export const ClientReceiverStation: React.FC = () => {
       : "border-amber-300/45";
 
   return (
-    <div className="max-w-[1040px] mx-auto px-6 py-5 flex flex-col gap-5">
+    <div className="w-full px-6 pt-10 pb-6 bg-transparent flex-1 flex flex-col gap-4">
       {/* Immersive Receiver Glass Hero */}
       <section className="lg-panel rounded-[28px] p-6 overflow-hidden">
         <div

@@ -19,7 +19,7 @@ import { dbLabel, formatTime, formatUptime, isLoopback, spacedCode, useAppStore 
 const segmentsFor = (db: number, segments: number) =>
   db <= -60 ? 0 : Math.min(segments, Math.max(0, Math.round(((db + 60) / 63) * segments)));
 
-const sliderFill = (pct: number, color = "rgba(130, 156, 255, 0.95)") =>
+const sliderFill = (pct: number, color = "rgba(255, 149, 0, 0.95)") =>
   ({
     "--slider-bg": `linear-gradient(to right, ${color} 0%, ${color} ${pct}%, rgba(255,255,255,0.14) ${pct}%, rgba(255,255,255,0.14) 100%)`,
   }) as React.CSSProperties;
@@ -37,7 +37,7 @@ const Meter: React.FC<{ label: string; db: number }> = ({ label, db }) => {
           if (on) {
             if (i >= 26) color = "bg-rose-400 shadow-[0_0_10px_rgba(255,107,139,0.85)]";
             else if (i >= 21) color = "bg-amber-300 shadow-[0_0_8px_rgba(255,202,85,0.65)]";
-            else if (i >= 14) color = "bg-cyan-300 shadow-[0_0_6px_rgba(56,220,255,0.45)]";
+            else if (i >= 14) color = "bg-amber-400 shadow-[0_0_6px_rgba(255,159,10,0.45)]";
             else color = "bg-emerald-300 shadow-[0_0_6px_rgba(56,229,167,0.45)]";
           }
           return <div key={i} className={`rounded-full transition-colors duration-75 ${color}`} />;
@@ -150,7 +150,7 @@ const SpeakerCard: React.FC<{ client: ClientSpeakerInfo }> = ({ client }) => {
           min={0}
           max={100}
           value={volPct}
-          style={sliderFill(volPct, client.muted ? "rgba(255,255,255,0.28)" : "rgba(130, 156, 255, 0.95)")}
+          style={sliderFill(volPct, client.muted ? "rgba(255,255,255,0.28)" : "rgba(255, 149, 0, 0.95)")}
           aria-label={`${client.name} volume`}
           onChange={(e) => setVolume(Number(e.target.value) / 100)}
           onPointerUp={() => speaker(client.id, { volume })}
@@ -164,7 +164,7 @@ const SpeakerCard: React.FC<{ client: ClientSpeakerInfo }> = ({ client }) => {
         <span className="text-[11px] text-white/52 font-mono">
           {client.channel_mode}
           {client.delay_ms !== 0 && ` · ${client.delay_ms > 0 ? "+" : ""}${client.delay_ms.toFixed(1)} ms`}
-          {client.solo && <span className="text-cyan-200 font-semibold"> · Solo</span>}
+          {client.solo && <span className="text-amber-300 font-semibold"> · Solo</span>}
         </span>
         <div className="flex items-center gap-1.5">
           <button
@@ -245,13 +245,13 @@ export const HostCommandCenter: React.FC = () => {
     });
 
   return (
-    <div className="max-w-[1040px] mx-auto px-6 py-5 flex flex-col gap-5">
+    <div className="w-full px-6 pt-10 pb-6 bg-transparent flex-1 flex flex-col gap-4">
       {/* Live Liquid Glass Hero Card with Digit Tiles */}
       <section className="lg-panel rounded-[28px] p-6 overflow-hidden">
         <div
           className="pointer-events-none absolute -top-24 -left-16 w-80 h-80 rounded-full blur-3xl transition-opacity duration-150"
           style={{
-            background: "radial-gradient(circle, rgba(108,140,255,0.65) 0%, transparent 70%)",
+            background: "radial-gradient(circle, rgba(255,132,24,0.55) 0%, transparent 70%)",
             opacity: 0.35 + energy * 0.48,
           }}
         />
@@ -266,7 +266,7 @@ export const HostCommandCenter: React.FC = () => {
                 {formatUptime(host.uptime_secs)}
               </span>
               {host.relay.state === "active" && (
-                <span className="lg-card inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[10.5px] font-medium text-cyan-100">
+                <span className="lg-card inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[10.5px] font-medium text-amber-200">
                   <Globe className="w-3 h-3" /> Relay Active
                 </span>
               )}
@@ -335,11 +335,11 @@ export const HostCommandCenter: React.FC = () => {
           <div className="flex items-center gap-3 min-w-0">
             <div className="flex items-end gap-[3px] h-5 shrink-0" aria-hidden="true">
               <span
-                className="w-[3px] h-5 rounded-full bg-indigo-300 transition-transform duration-100 origin-bottom"
+                className="w-[3px] h-5 rounded-full bg-amber-400 transition-transform duration-100 origin-bottom"
                 style={{ transform: `scaleY(${Math.max(0.2, energy * 0.9)})` }}
               />
               <span
-                className="w-[3px] h-5 rounded-full bg-cyan-200 transition-transform duration-100 origin-bottom"
+                className="w-[3px] h-5 rounded-full bg-orange-400 transition-transform duration-100 origin-bottom"
                 style={{ transform: `scaleY(${Math.max(0.25, energy)})` }}
               />
               <span
@@ -396,7 +396,7 @@ export const HostCommandCenter: React.FC = () => {
             >
               <div className="lg-well w-full h-2 rounded-full overflow-hidden">
                 <div
-                  className="h-full rounded-full bg-gradient-to-r from-indigo-400 via-blue-300 to-cyan-300 shadow-[0_0_12px_rgba(108,140,255,0.65)]"
+                  className="h-full rounded-full bg-gradient-to-r from-amber-500 via-orange-400 to-rose-500 shadow-[0_0_12px_rgba(255,122,24,0.6)]"
                   style={{ width: `${progressPct}%` }}
                 />
               </div>
@@ -440,7 +440,7 @@ export const HostCommandCenter: React.FC = () => {
                   onClick={() => setLoop(!transport.looping)}
                   aria-label="Toggle loop"
                   className={`w-9 h-9 rounded-full flex items-center justify-center transition-all ${
-                    transport.looping ? "lg-active-pill text-cyan-200" : "lg-btn text-white/65"
+                    transport.looping ? "lg-active-pill text-black" : "lg-btn text-white/65"
                   }`}
                 >
                   <Repeat className="w-4 h-4" />

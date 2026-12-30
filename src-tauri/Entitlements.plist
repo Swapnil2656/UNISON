@@ -7,5 +7,8 @@
 	     Unison never captures the microphone itself. -->
 	<key>com.apple.security.device.audio-input</key>
 	<true/>
+	<!-- Control Spotify & Apple Music playback and queue tracks -->
+	<key>com.apple.security.automation.apple-events</key>
+	<true/>
 </dict>
 </plist>

@@ -123,7 +123,13 @@ struct HostStats {
     peak_left: AtomicU32,
     peak_right: AtomicU32,
     rms: AtomicU32,
+    /// 32 log-spaced FFT magnitude bands (30 Hz..18 kHz), normalized 0.0..1.0 (-60..0 dBFS)
+    spectrum: Mutex<[f32; SPECTRUM_BANDS]>,
 }
+
+/// Number of logarithmic frequency bands computed by the real-time FFT analyzer
+pub const SPECTRUM_BANDS: usize = 32;
+const FFT_SIZE: usize = 1024;
 
 /// What the host is sending, for display
 #[derive(Debug, Clone, Copy, Serialize, Default)]
@@ -134,6 +140,8 @@ pub struct HostAudioStats {
     pub peak_right: f32,
     /// Recent RMS level, 0.0 to 1.0
     pub rms: f32,
+    /// 32 real FFT bands (30 Hz to 18 kHz), normalized 0.0 (-60 dBFS) to 1.0 (0 dBFS)
+    pub spectrum: [f32; SPECTRUM_BANDS],
 }
 
 fn store_f32(cell: &AtomicU32, value: f32) {
@@ -201,6 +209,9 @@ impl HostPipeline {
             let has_monitor = monitor.is_some();
             tasks.push(tokio::spawn(async move {
                 let mut dsp = StereoEq::new(proto::DEFAULT_SAMPLE_RATE);
+                let mut fft_ring = vec![0.0f32; FFT_SIZE];
+                let mut fft_pos = 0usize;
+                let mut fft_filled = 0usize;
                 let mut opus_enc: Option<(u32, OpusEncoder)> = None;
                 while let Some(mut packet) = packets.recv().await {
                     let g = load_f32(&gain);
@@ -211,6 +222,20 @@ impl HostPipeline {
                     dsp.set_settings(current_eq);
                     dsp.process(&mut packet.samples);
                     record_levels(&stats, &packet.samples);
+
+                    // Feed mono mix into rolling FFT window (post-EQ so EQ moves visibly on the analyzer)
+                    for frame in packet.samples.chunks_exact(2) {
+                        fft_ring[fft_pos] = 0.5 * (frame[0] + frame[1]);
+                        fft_pos = (fft_pos + 1) % FFT_SIZE;
+                        fft_filled = (fft_filled + 1).min(FFT_SIZE);
+                    }
+                    if fft_filled == FFT_SIZE {
+                        let bands = compute_spectrum_32(&fft_ring, fft_pos, proto::DEFAULT_SAMPLE_RATE);
+                        let mut spec = stats.spectrum.lock().unwrap_or_else(|e| e.into_inner());
+                        for (slot, &now) in spec.iter_mut().zip(bands.iter()) {
+                            *slot = now.max(*slot * 0.72);
+                        }
+                    }
 
                     if let Some(server) = &server {
                         let kbps = opus_bitrate_kbps.load(Ordering::Relaxed);
@@ -349,8 +374,93 @@ impl HostPipeline {
             peak_left: load_f32(&self.stats.peak_left),
             peak_right: load_f32(&self.stats.peak_right),
             rms: load_f32(&self.stats.rms),
+            spectrum: *self.stats.spectrum.lock().unwrap_or_else(|e| e.into_inner()),
         }
     }
+}
+
+/// Pure-Rust in-place Radix-2 Cooley-Tukey FFT on a 1024-sample Hann-windowed ring buffer,
+/// grouped into 32 log-spaced frequency bands from 30 Hz to 18 kHz (-60..0 dBFS -> 0..1).
+pub fn compute_spectrum_32(ring: &[f32], start: usize, sample_rate: u32) -> [f32; SPECTRUM_BANDS] {
+    let mut re = [0.0f32; FFT_SIZE];
+    let mut im = [0.0f32; FFT_SIZE];
+    let n = FFT_SIZE;
+    let n_f = n as f32;
+
+    // Apply Hann window while unwrapping ring buffer in chronological order
+    for i in 0..n {
+        let sample = ring[(start + i) % n];
+        let win = 0.5 * (1.0 - (std::f32::consts::TAU * i as f32 / (n_f - 1.0)).cos());
+        re[i] = sample * win;
+    }
+
+    // Bit-reversal permutation
+    let mut j = 0usize;
+    for i in 1..n {
+        let mut bit = n >> 1;
+        while j & bit != 0 {
+            j ^= bit;
+            bit >>= 1;
+        }
+        j ^= bit;
+        if i < j {
+            re.swap(i, j);
+        }
+    }
+
+    // Iterative butterflies
+    let mut len = 2usize;
+    while len <= n {
+        let half = len / 2;
+        let angle = -std::f32::consts::TAU / len as f32;
+        let (wlen_im, wlen_re) = angle.sin_cos();
+        let mut i = 0;
+        while i < n {
+            let (mut wre, mut wim) = (1.0f32, 0.0f32);
+            for k in 0..half {
+                let u_re = re[i + k];
+                let u_im = im[i + k];
+                let v_re = re[i + k + half] * wre - im[i + k + half] * wim;
+                let v_im = re[i + k + half] * wim + im[i + k + half] * wre;
+                re[i + k] = u_re + v_re;
+                im[i + k] = u_im + v_im;
+                re[i + k + half] = u_re - v_re;
+                im[i + k + half] = u_im - v_im;
+                let next_re = wre * wlen_re - wim * wlen_im;
+                wim = wre * wlen_im + wim * wlen_re;
+                wre = next_re;
+            }
+            i += len;
+        }
+        len <<= 1;
+    }
+
+    // Map FFT bins to 32 log-spaced bands (30 Hz..18 kHz)
+    let sr = sample_rate.max(1) as f32;
+    let f_min = 30.0f32;
+    let f_max = (sr * 0.45).min(18_000.0);
+    let ratio = f_max / f_min;
+    let norm = 4.0 / n_f; // compensate Hann coherent gain (~0.5) & single-sided spectrum (2/N)
+    let mut bands = [0.0f32; SPECTRUM_BANDS];
+
+    for b in 0..SPECTRUM_BANDS {
+        let f0 = f_min * ratio.powf(b as f32 / SPECTRUM_BANDS as f32);
+        let f1 = f_min * ratio.powf((b + 1) as f32 / SPECTRUM_BANDS as f32);
+        let k0 = ((f0 * n_f / sr).floor() as usize).clamp(1, n / 2 - 1);
+        let k1 = ((f1 * n_f / sr).ceil() as usize).clamp(k0, n / 2 - 1);
+
+        let mut peak = 0.0f32;
+        for k in k0..=k1 {
+            let mag = (re[k] * re[k] + im[k] * im[k]).sqrt() * norm;
+            if mag > peak {
+                peak = mag;
+            }
+        }
+        let db = if peak <= 1e-6 { -120.0 } else { 20.0 * peak.log10() };
+        bands[b] = ((db + 60.0) / 60.0).clamp(0.0, 1.0);
+    }
+
+    bands
 }
 
 /// Keep a meter that jumps up at once and falls back gradually
@@ -697,5 +807,34 @@ impl Drop for ClientPipeline {
         for task in &self.tasks {
             task.abort();
         }
+    }
+}
+
+#[cfg(test)]
+mod spectrum_tests {
+    use super::*;
+
+    fn peak_band_for(freq_hz: f32) -> usize {
+        let mut ring = vec![0.0f32; FFT_SIZE];
+        for (i, s) in ring.iter_mut().enumerate() {
+            *s = 0.8 * (std::f32::consts::TAU * freq_hz * i as f32 / 48_000.0).sin();
+        }
+        let bands = compute_spectrum_32(&ring, 0, 48_000);
+        bands
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.total_cmp(b.1))
+            .map(|(i, _)| i)
+            .unwrap()
+    }
+
+    #[test]
+    fn fft_places_bass_and_treble_in_distinct_logarithmic_bands() {
+        let bass = peak_band_for(150.0);
+        let mid = peak_band_for(1_000.0);
+        let treble = peak_band_for(6_500.0);
+        assert!(bass < 12, "150 Hz landed in band {bass}");
+        assert!(mid > bass && mid < treble, "expected bass < mid < treble, got {bass}, {mid}, {treble}");
+        assert!(treble > 22, "6.5 kHz landed in band {treble}");
     }
 }
