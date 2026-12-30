@@ -63,10 +63,70 @@ pub(crate) struct PlayResolved {
     pub uri: String,
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct YtControlEvent {
+    pub action: String,
+    pub position_ms: Option<u64>,
+}
+
 pub(crate) fn emit_yt_stop() {
     if let Some(app) = APP_HANDLE.get() {
         let _ = app.emit("yt_stop", ());
     }
+}
+
+pub(crate) fn emit_yt_control(action: &str, position_ms: Option<u64>) {
+    if let Some(app) = APP_HANDLE.get() {
+        let _ = app.emit(
+            "yt_control",
+            YtControlEvent {
+                action: action.to_string(),
+                position_ms,
+            },
+        );
+    }
+}
+
+/// Which local app is currently playing on the host (for guest remote control).
+/// Returns `"youtube_embed"`, `"Spotify"`, or `"Music"`.
+pub(crate) fn active_remote_target() -> Option<String> {
+    if let Some(yt) = yt_np_slot().lock().unwrap_or_else(|e| e.into_inner()).clone() {
+        if yt.playing {
+            return Some("youtube_embed".into());
+        }
+    }
+    if let Some(app) = app_np_slot().lock().unwrap_or_else(|e| e.into_inner()).clone() {
+        if app.source == "spotify" {
+            return Some("Spotify".into());
+        }
+        if app.source == "apple_music" {
+            return Some("Music".into());
+        }
+    }
+    if yt_np_slot().lock().unwrap_or_else(|e| e.into_inner()).is_some() {
+        return Some("youtube_embed".into());
+    }
+    None
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn control_sync(app_name: &str, action: &str) -> Result<(), String> {
+    macos::control(app_name, action)
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn control_sync(_app_name: &str, _action: &str) -> Result<(), String> {
+    Err("Local music app control is currently implemented on macOS first.".into())
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn seek_sync(app_name: &str, position_ms: u64) -> Result<(), String> {
+    macos::seek(app_name, position_ms)
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn seek_sync(_app_name: &str, _position_ms: u64) -> Result<(), String> {
+    Err("Local music app seeking is currently implemented on macOS first.".into())
 }
 
 fn emit_yt_play(video_id: &str, title: &str, fallback_url: &str) -> bool {

@@ -343,6 +343,7 @@ export const DjModeView: React.FC<{ embedded?: boolean; hideSpectrum?: boolean }
     queueNext,
     queuePrev,
     queueJump,
+    remoteControl,
     controlMusicApp,
     seekMusicApp,
     setGain,
@@ -446,9 +447,10 @@ export const DjModeView: React.FC<{ embedded?: boolean; hideSpectrum?: boolean }
   }, [systemVolume]);
 
   const progressPct = durMs > 0 ? Math.max(0, Math.min(100, (elapsedMs / durMs) * 100)) : 0;
-  const canPlay = hasTransport || usingYt || Boolean(activeApp) || Boolean(currentQueue);
-  const canSkip = Boolean(activeApp) || usingYt || queue.items.length > 0;
-  const canSeek = durMs > 0 && (hasTransport || usingYt || Boolean(activeApp));
+  const isClientSession = Boolean(client);
+  const canPlay = hasTransport || usingRemoteNp || isClientSession || usingYt || Boolean(activeApp) || Boolean(currentQueue);
+  const canSkip = isClientSession || Boolean(activeApp) || usingYt || queue.items.length > 0;
+  const canSeek = durMs > 0 && (hasTransport || usingRemoteNp || usingYt || Boolean(activeApp));
 
   const seekTo = (e: React.PointerEvent<HTMLDivElement>) => {
     if (!canSeek) return;
@@ -459,6 +461,7 @@ export const DjModeView: React.FC<{ embedded?: boolean; hideSpectrum?: boolean }
     syncRef.current = { pos: target, at: performance.now() };
     setElapsedMs(target);
     if (hasTransport) seek(target);
+    else if (usingRemoteNp) remoteControl({ action: "seek", position_ms: target });
     else if (usingYt) ytControl.seekMs(target);
     else if (activeApp) seekMusicApp(activeApp.app_name, target);
   };
@@ -529,7 +532,11 @@ export const DjModeView: React.FC<{ embedded?: boolean; hideSpectrum?: boolean }
             <button
               type="button"
               onClick={() =>
-                queue.items.length > 0 ? queuePrev() : activeApp && controlMusicApp(activeApp.app_name, "prev")
+                isClientSession
+                  ? remoteControl({ action: "prev" })
+                  : queue.items.length > 0
+                    ? queuePrev()
+                    : activeApp && controlMusicApp(activeApp.app_name, "prev")
               }
               disabled={!canSkip}
               className="h-10 bg-black hover:bg-[#141414] flex items-center justify-center text-white disabled:opacity-35"
@@ -541,13 +548,15 @@ export const DjModeView: React.FC<{ embedded?: boolean; hideSpectrum?: boolean }
               onClick={() =>
                 hasTransport
                   ? togglePlay()
-                  : usingYt
-                    ? ytControl.togglePlayPause()
-                    : activeApp?.title
-                      ? controlMusicApp(activeApp.app_name, "play_pause")
-                      : currentQueue
-                        ? queueJump(currentQueue.id)
-                        : undefined
+                  : isClientSession
+                    ? remoteControl({ action: "play_pause" })
+                    : usingYt
+                      ? ytControl.togglePlayPause()
+                      : activeApp?.title
+                        ? controlMusicApp(activeApp.app_name, "play_pause")
+                        : currentQueue
+                          ? queueJump(currentQueue.id)
+                          : undefined
               }
               disabled={!canPlay}
               className="h-10 bg-white hover:bg-[#22e58b] text-black font-mono text-[11px] font-bold uppercase flex items-center justify-center gap-1.5 disabled:opacity-35"
@@ -558,7 +567,11 @@ export const DjModeView: React.FC<{ embedded?: boolean; hideSpectrum?: boolean }
             <button
               type="button"
               onClick={() =>
-                queue.items.length > 0 ? queueNext() : activeApp && controlMusicApp(activeApp.app_name, "next")
+                isClientSession
+                  ? remoteControl({ action: "next" })
+                  : queue.items.length > 0
+                    ? queueNext()
+                    : activeApp && controlMusicApp(activeApp.app_name, "next")
               }
               disabled={!canSkip}
               className="h-10 bg-black hover:bg-[#141414] flex items-center justify-center text-white disabled:opacity-35"

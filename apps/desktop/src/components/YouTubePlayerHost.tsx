@@ -139,9 +139,24 @@ export const YouTubePlayerHost: React.FC = () => {
       .then((u) => (unStop = u))
       .catch(() => {});
 
+    let unControl: (() => void) | undefined;
+    api
+      .onYtControl((payload) => {
+        if (payload.action === "toggle") {
+          sendToPlayer({ type: "toggle" });
+        } else if (payload.action === "seek" && typeof payload.position_ms === "number") {
+          const clamped = Math.max(0, payload.position_ms);
+          sendToPlayer({ type: "seek", seconds: clamped / 1000 });
+          setYtPlayer({ positionMs: clamped });
+        }
+      })
+      .then((u) => (unControl = u))
+      .catch(() => {});
+
     return () => {
       unPlay?.();
       unStop?.();
+      unControl?.();
     };
   }, []);
 

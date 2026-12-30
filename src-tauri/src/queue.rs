@@ -18,8 +18,8 @@ use syncspeaker_engine::{sanitize_upload_filename, FilePlayer, HostQueueEntry, S
 use syncspeaker_network::ClientMessage;
 use syncspeaker_protocol::{
     self as proto, Message, QueueAddMusicMessage, QueueCommand, QueueMoveMessage,
-    QueueRemoveMessage, QueueSnapshot, TrackUploadChunk, TrackUploadEnd, TrackUploadError,
-    TrackUploadStart,
+    QueueRemoveMessage, QueueSnapshot, RemoteControlCommand, TrackUploadChunk, TrackUploadEnd,
+    TrackUploadError, TrackUploadStart,
 };
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::task::JoinHandle;
@@ -495,6 +495,9 @@ pub(crate) fn spawn_queue_pump(
                         apply_queue_command(host, cmd);
                     }
                 }
+                Message::RemoteControl(cmd) => {
+                    apply_remote_control(cmd);
+                }
                 Message::TrackUploadStart(start) => {
                     let safe_name = sanitize_upload_filename(&start.file_name);
                     if start.size_bytes == 0 || start.size_bytes > MAX_UPLOAD_BYTES {
@@ -621,6 +624,108 @@ fn send_upload_error(device_id: Uuid, upload_id: &str, reason: String) {
                 reason,
             }),
         );
+    }
+}
+
+pub(crate) fn apply_remote_control(cmd: RemoteControlCommand) {
+    // 1. Handle local file transport or queue-based Next/Prev under the session lock.
+    let external: Option<(String, RemoteControlCommand)> = {
+        let mut guard = lock_session();
+        let Session::Host(host) = &mut *guard else {
+            return;
+        };
+        if let Some(file) = &host.file {
+            match cmd {
+                RemoteControlCommand::PlayPause => {
+                    if file.transport().playing {
+                        if file.pause() {
+                            flush_everywhere(host, Message::Pause);
+                        }
+                    } else {
+                        file.play();
+                    }
+                    return;
+                }
+                RemoteControlCommand::Seek { position_ms } => {
+                    if file.seek(position_ms).is_ok() {
+                        flush_everywhere(host, Message::Seek(proto::SeekMessage { position: position_ms * 1_000_000 }));
+                    }
+                    return;
+                }
+                RemoteControlCommand::Next if !host.queue.is_empty() => {
+                    apply_queue_command(host, QueueCommand::Next);
+                    return;
+                }
+                RemoteControlCommand::Prev if !host.queue.is_empty() => {
+                    apply_queue_command(host, QueueCommand::Prev);
+                    return;
+                }
+                _ => return,
+            }
+        }
+        // When streaming from Spotify / Apple Music / YT Music, route Next/Prev
+        // through Unison's unified queue if it has items!
+        if !host.queue.is_empty() {
+            match cmd {
+                RemoteControlCommand::Next => {
+                    apply_queue_command(host, QueueCommand::Next);
+                    return;
+                }
+                RemoteControlCommand::Prev => {
+                    apply_queue_command(host, QueueCommand::Prev);
+                    return;
+                }
+                _ => {}
+            }
+        }
+        crate::music_apps::active_remote_target().map(|target| (target, cmd))
+    };
+
+    // 2. Execute external app AppleScript or embedded YT control outside the session lock.
+    if let Some((target, cmd)) = external {
+        if target == "youtube_embed" {
+            match cmd {
+                RemoteControlCommand::PlayPause => crate::music_apps::emit_yt_control("toggle", None),
+                RemoteControlCommand::Seek { position_ms } => {
+                    crate::music_apps::emit_yt_control("seek", Some(position_ms));
+                }
+                _ => {}
+            }
+        } else {
+            std::thread::spawn(move || {
+                let res = match cmd {
+                    RemoteControlCommand::PlayPause => crate::music_apps::control_sync(&target, "play_pause"),
+                    RemoteControlCommand::Next => crate::music_apps::control_sync(&target, "next"),
+                    RemoteControlCommand::Prev => crate::music_apps::control_sync(&target, "prev"),
+                    RemoteControlCommand::Seek { position_ms } => crate::music_apps::seek_sync(&target, position_ms),
+                };
+                if let Err(e) = res {
+                    tracing::warn!("Remote control '{target}' failed: {e}");
+                }
+            });
+        }
+    }
+}
+
+/// Send a remote playback command (Play/Pause, Next, Prev, Seek) from a listening
+/// guest to the host (or apply locally if called on the host).
+#[tauri::command]
+pub async fn remote_control(action: RemoteControlCommand) -> Result<(), String> {
+    let outgoing = {
+        let guard = lock_session();
+        match &*guard {
+            Session::Client(c) => Some(c.pipeline.outgoing_sender()),
+            Session::Host(_) => None,
+            _ => return Err("Not in a session.".into()),
+        }
+    };
+    if let Some(tx) = outgoing {
+        tx.send(Message::RemoteControl(action))
+            .await
+            .map_err(|_| "Lost connection to host.".to_string())
+    } else {
+        apply_remote_control(action);
+        Ok(())
     }
 }
 

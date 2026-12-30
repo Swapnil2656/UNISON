@@ -385,6 +385,9 @@ export const onLocalMonitor = (handler: (active: boolean) => void) =>
 export const onYtPlay = (handler: (payload: YtPlayPayload) => void) =>
   listen<YtPlayPayload>("yt_play", (e) => handler(e.payload));
 export const onYtStop = (handler: () => void) => listen<void>("yt_stop", () => handler());
+export const onYtControl = (
+  handler: (payload: { action: string; position_ms?: number | null }) => void,
+) => listen<{ action: string; position_ms?: number | null }>("yt_control", (e) => handler(e.payload));
 
 // ── Collaborative queue & music apps ─────────────────────────────────────
 
@@ -401,7 +404,15 @@ export const queueAddMusicTrack = (track: MusicTrackInfo) =>
 export const queueRemove = (id: string) => invoke<void>("queue_remove", { id });
 export const queueMove = (fromIndex: number, toIndex: number) =>
   invoke<void>("queue_move", { fromIndex, toIndex });
+export type RemoteControlCommand =
+  | { action: "play_pause" }
+  | { action: "next" }
+  | { action: "prev" }
+  | { action: "seek"; position_ms: number };
+
 export const queueAction = (action: QueueCommand) => invoke<void>("queue_action", { action });
+export const remoteControl = (action: RemoteControlCommand) =>
+  invoke<void>("remote_control", { action });
 
 export const getMusicAppsState = () => invoke<MusicAppState[]>("get_music_apps_state");
 export const controlMusicApp = (appName: string, action: "play_pause" | "next" | "prev") =>

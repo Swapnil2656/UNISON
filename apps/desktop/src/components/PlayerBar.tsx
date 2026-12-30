@@ -191,6 +191,7 @@ export const PlayerBar: React.FC<{ leftOffset?: number }> = ({ leftOffset = 0 })
     controlMusicApp,
     seekMusicApp,
     queueJump,
+    remoteControl,
     localMonitor,
     ytPlayer,
     hostNowPlaying,
@@ -325,9 +326,11 @@ export const PlayerBar: React.FC<{ leftOffset?: number }> = ({ leftOffset = 0 })
         ? activeApp?.artwork_url ?? null
         : null;
   const artworkColor = useArtworkColor(artworkUrl);
-  const canPlayPause = usingTransport || usingYt || usingMusicApp || Boolean(currentQueueItem);
-  const canSkip = hasQueue || usingMusicApp;
-  const canSeek = durationMs > 0 && (usingTransport || usingYt || usingMusicApp);
+  const isClientSession = Boolean(client);
+  const canPlayPause =
+    usingTransport || usingRemoteNp || isClientSession || usingYt || usingMusicApp || Boolean(currentQueueItem);
+  const canSkip = isClientSession || hasQueue || usingMusicApp;
+  const canSeek = durationMs > 0 && (usingTransport || usingRemoteNp || usingYt || usingMusicApp);
 
   const commitSeek = (targetMs: number) => {
     const clamped = Math.max(0, Math.min(durationMs, Math.round(targetMs)));
@@ -335,6 +338,7 @@ export const PlayerBar: React.FC<{ leftOffset?: number }> = ({ leftOffset = 0 })
     setElapsedMs(clamped);
     setScrubMs(null);
     if (usingTransport) seek(clamped);
+    else if (usingRemoteNp) remoteControl({ action: "seek", position_ms: clamped });
     else if (usingYt) ytControl.seekMs(clamped);
     else if (activeApp) seekMusicApp(activeApp.app_name, clamped);
   };
@@ -417,7 +421,15 @@ export const PlayerBar: React.FC<{ leftOffset?: number }> = ({ leftOffset = 0 })
         <div className="flex items-center justify-center gap-7">
           <button
             type="button"
-            onClick={() => (hasQueue ? queuePrev() : activeApp?.title ? controlMusicApp(activeApp.app_name, "prev") : undefined)}
+            onClick={() =>
+              isClientSession
+                ? remoteControl({ action: "prev" })
+                : hasQueue
+                  ? queuePrev()
+                  : activeApp?.title
+                    ? controlMusicApp(activeApp.app_name, "prev")
+                    : undefined
+            }
             disabled={!canSkip}
             className="w-10 h-9 flex items-center justify-center text-white/80 hover:text-white transition-colors disabled:opacity-30"
             aria-label="Previous"
@@ -429,13 +441,15 @@ export const PlayerBar: React.FC<{ leftOffset?: number }> = ({ leftOffset = 0 })
             onClick={() =>
               usingTransport
                 ? togglePlay()
-                : usingYt
-                  ? ytControl.togglePlayPause()
-                  : activeApp?.title
-                    ? controlMusicApp(activeApp.app_name, "play_pause")
-                    : currentQueueItem
-                      ? queueJump(currentQueueItem.id)
-                      : undefined
+                : isClientSession
+                  ? remoteControl({ action: "play_pause" })
+                  : usingYt
+                    ? ytControl.togglePlayPause()
+                    : activeApp?.title
+                      ? controlMusicApp(activeApp.app_name, "play_pause")
+                      : currentQueueItem
+                        ? queueJump(currentQueueItem.id)
+                        : undefined
             }
             disabled={!canPlayPause}
             className="w-14 h-9 flex items-center justify-center bg-white text-black hover:bg-[#22e58b] transition-colors disabled:opacity-35"
@@ -445,7 +459,15 @@ export const PlayerBar: React.FC<{ leftOffset?: number }> = ({ leftOffset = 0 })
           </button>
           <button
             type="button"
-            onClick={() => (hasQueue ? queueNext() : activeApp?.title ? controlMusicApp(activeApp.app_name, "next") : undefined)}
+            onClick={() =>
+              isClientSession
+                ? remoteControl({ action: "next" })
+                : hasQueue
+                  ? queueNext()
+                  : activeApp?.title
+                    ? controlMusicApp(activeApp.app_name, "next")
+                    : undefined
+            }
             disabled={!canSkip}
             className="w-10 h-9 flex items-center justify-center text-white/80 hover:text-white transition-colors disabled:opacity-30"
             aria-label="Next"

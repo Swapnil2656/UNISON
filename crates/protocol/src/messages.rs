@@ -36,6 +36,7 @@ pub enum MessageType {
     TrackUploadError = 0x47,
     QueueAddMusic = 0x48,
     NowPlaying = 0x49,
+    RemoteControl = 0x4A,
     KeyExchange = 0x50,
     EncryptedFrame = 0x51,
     Error = 0xFF,
@@ -71,6 +72,7 @@ impl MessageType {
             0x47 => Some(Self::TrackUploadError),
             0x48 => Some(Self::QueueAddMusic),
             0x49 => Some(Self::NowPlaying),
+            0x4A => Some(Self::RemoteControl),
             0x50 => Some(Self::KeyExchange),
             0x51 => Some(Self::EncryptedFrame),
             0xFF => Some(Self::Error),
@@ -381,6 +383,18 @@ pub struct NowPlayingInfo {
     pub artwork_url: Option<String>,
 }
 
+/// Remote playback control sent from a listening guest to the host so guests
+/// can play/pause, skip, or seek regardless of whether the host is playing a
+/// file, Spotify, Apple Music, or embedded YouTube Music.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum RemoteControlCommand {
+    PlayPause,
+    Next,
+    Prev,
+    Seek { position_ms: u64 },
+}
+
 /// Remove a track from the collaborative queue
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct QueueRemoveMessage {
@@ -467,6 +481,7 @@ pub enum Message {
     QueueState(QueueSnapshot),
     QueueAddMusic(QueueAddMusicMessage),
     NowPlaying(NowPlayingInfo),
+    RemoteControl(RemoteControlCommand),
     QueueRemove(QueueRemoveMessage),
     QueueMove(QueueMoveMessage),
     QueueAction(QueueCommand),
@@ -502,6 +517,7 @@ impl Message {
             Message::QueueState(_) => MessageType::QueueState,
             Message::QueueAddMusic(_) => MessageType::QueueAddMusic,
             Message::NowPlaying(_) => MessageType::NowPlaying,
+            Message::RemoteControl(_) => MessageType::RemoteControl,
             Message::QueueRemove(_) => MessageType::QueueRemove,
             Message::QueueMove(_) => MessageType::QueueMove,
             Message::QueueAction(_) => MessageType::QueueAction,

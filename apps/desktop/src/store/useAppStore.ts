@@ -205,6 +205,7 @@ export interface AppState {
   queuePrev: () => Promise<void>;
   queueJump: (id: string) => Promise<void>;
   queueClear: () => Promise<void>;
+  remoteControl: (action: api.RemoteControlCommand) => Promise<void>;
   refreshMusicApps: () => Promise<void>;
   controlMusicApp: (appName: string, action: "play_pause" | "next" | "prev") => Promise<void>;
   seekMusicApp: (appName: string, positionMs: number) => Promise<void>;
@@ -779,6 +780,13 @@ export const useAppStore = create<AppState>((set, get) => ({
   queueClear: async () => {
     try {
       await api.queueAction({ action: "clear" });
+    } catch (e) {
+      get().fail(e);
+    }
+  },
+  remoteControl: async (action) => {
+    try {
+      await api.remoteControl(action);
     } catch (e) {
       get().fail(e);
     }

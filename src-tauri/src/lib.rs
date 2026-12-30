@@ -104,6 +104,7 @@ pub fn run() {
             queue::queue_remove,
             queue::queue_move,
             queue::queue_action,
+            queue::remote_control,
             playlists::list_saved_playlists,
             playlists::save_queue_as_playlist,
             playlists::save_community_playlist_locally,

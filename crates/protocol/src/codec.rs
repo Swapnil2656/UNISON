@@ -182,6 +182,11 @@ fn encode_payload(msg: &Message) -> Result<Vec<u8>, ProtocolError> {
                 .map_err(|e| ProtocolError::InvalidPayload(e.to_string()))?;
             buf.write_all(&json)?;
         }
+        Message::RemoteControl(cmd) => {
+            let json = serde_json::to_vec(cmd)
+                .map_err(|e| ProtocolError::InvalidPayload(e.to_string()))?;
+            buf.write_all(&json)?;
+        }
         Message::QueueRemove(r) => {
             let json = serde_json::to_vec(r)
                 .map_err(|e| ProtocolError::InvalidPayload(e.to_string()))?;
@@ -423,6 +428,11 @@ fn decode_payload(msg_type: MessageType, payload: &[u8]) -> Result<Message, Prot
             let np: NowPlayingInfo = serde_json::from_slice(payload)
                 .map_err(|e| ProtocolError::InvalidPayload(e.to_string()))?;
             Ok(Message::NowPlaying(np))
+        }
+        MessageType::RemoteControl => {
+            let cmd: RemoteControlCommand = serde_json::from_slice(payload)
+                .map_err(|e| ProtocolError::InvalidPayload(e.to_string()))?;
+            Ok(Message::RemoteControl(cmd))
         }
         MessageType::QueueRemove => {
             let r: QueueRemoveMessage = serde_json::from_slice(payload)
@@ -765,6 +775,13 @@ mod tests {
         match decoded {
             Message::NowPlaying(got) => assert_eq!(got, np),
             _ => panic!("Expected NowPlaying"),
+        }
+
+        let rc = RemoteControlCommand::Seek { position_ms: 95_000 };
+        let (decoded, _) = decode(&encode(&Message::RemoteControl(rc.clone())).unwrap()).unwrap();
+        match decoded {
+            Message::RemoteControl(got) => assert_eq!(got, rc),
+            _ => panic!("Expected RemoteControl"),
         }
 
         let chunk = TrackUploadChunk {
