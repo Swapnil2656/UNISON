@@ -18,7 +18,7 @@ interface Props {
  *   music (live stereo telemetry when hosting, BPM pulse when idle).
  */
 export const HeroGraffiti: React.FC<Props> = ({ playing }) => {
-  const { status, hostTelemetry, localMonitor, musicApps, ytPlayer } = useAppStore();
+  const { status, hostTelemetry, localMonitor, musicApps, ytPlayer, hostNowPlaying } = useAppStore();
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const beatOriginRef = useRef<number>(typeof performance !== "undefined" ? performance.now() : 0);
 
@@ -31,7 +31,10 @@ export const HeroGraffiti: React.FC<Props> = ({ playing }) => {
         }
       : null;
 
-  const appPlaying = musicApps.some((a) => a.playing) || (ytPlayer.active && ytPlayer.playing);
+  const appPlaying =
+    musicApps.some((a) => a.playing) ||
+    (ytPlayer.active && ytPlayer.playing) ||
+    Boolean(status?.client && hostNowPlaying?.playing);
   const isPlaying = Boolean(
     playing ?? (appPlaying || status?.host?.transport?.playing || (liveLevels && liveLevels.rms > 0.03)),
   );

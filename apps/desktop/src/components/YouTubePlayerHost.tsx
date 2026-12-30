@@ -33,6 +33,7 @@ export const YouTubePlayerHost: React.FC = () => {
     sendToPlayer({ type: "stop" });
     setIframeSrc("");
     clearYtPlayer();
+    api.reportYtNowPlaying(null).catch(() => {});
   };
 
   useEffect(() => {
@@ -143,6 +144,25 @@ export const YouTubePlayerHost: React.FC = () => {
       unStop?.();
     };
   }, []);
+
+  // Sync embedded YouTube metadata to backend so listening devices see the track & thumbnail.
+  const ytPosSec = Math.floor(ytPlayer.positionMs / 1000);
+  useEffect(() => {
+    if (!ytPlayer.active) return;
+    api
+      .reportYtNowPlaying({
+        title: ytPlayer.title || "YouTube Music",
+        artist: null,
+        source: "youtube_music",
+        playing: ytPlayer.playing,
+        position_ms: ytPlayer.positionMs,
+        duration_ms: ytPlayer.durationMs,
+        artwork_url: ytPlayer.videoId
+          ? `https://i.ytimg.com/vi/${ytPlayer.videoId}/hqdefault.jpg`
+          : null,
+      })
+      .catch(() => {});
+  }, [ytPlayer.active, ytPlayer.videoId, ytPlayer.title, ytPlayer.playing, ytPosSec, ytPlayer.durationMs]);
 
   if (!ytPlayer.active && !iframeSrc) return null;
 

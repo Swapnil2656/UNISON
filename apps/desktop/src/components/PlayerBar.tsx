@@ -193,6 +193,7 @@ export const PlayerBar: React.FC<{ leftOffset?: number }> = ({ leftOffset = 0 })
     queueJump,
     localMonitor,
     ytPlayer,
+    hostNowPlaying,
     setView,
   } = useAppStore();
 
@@ -231,23 +232,30 @@ export const PlayerBar: React.FC<{ leftOffset?: number }> = ({ leftOffset = 0 })
   }, [systemVolume]);
 
   const usingTransport = hasTransport;
-  const usingYt = !usingTransport && ytPlayer.active;
-  const usingMusicApp = !usingTransport && !usingYt && activeApp !== null;
+  const usingRemoteNp = !usingTransport && Boolean(client) && Boolean(hostNowPlaying?.title);
+  const usingYt = !usingTransport && !usingRemoteNp && ytPlayer.active;
+  const usingMusicApp = !usingTransport && !usingRemoteNp && !usingYt && activeApp !== null;
   const isPlaying = usingTransport
     ? Boolean(host?.transport?.playing)
-    : usingYt
-      ? ytPlayer.playing
-      : Boolean(activeApp?.playing);
+    : usingRemoteNp
+      ? Boolean(hostNowPlaying?.playing)
+      : usingYt
+        ? ytPlayer.playing
+        : Boolean(activeApp?.playing);
   const sourcePosMs = usingTransport
     ? hostTelemetry?.position_ms ?? host?.transport?.position_ms ?? 0
-    : usingYt
-      ? ytPlayer.positionMs
-      : activeApp?.position_ms ?? 0;
+    : usingRemoteNp
+      ? hostNowPlaying?.position_ms ?? 0
+      : usingYt
+        ? ytPlayer.positionMs
+        : activeApp?.position_ms ?? 0;
   const durationMs = usingTransport
     ? hostTelemetry?.duration_ms ?? host?.transport?.duration_ms ?? 0
-    : usingYt
-      ? ytPlayer.durationMs
-      : activeApp?.duration_ms ?? 0;
+    : usingRemoteNp
+      ? hostNowPlaying?.duration_ms ?? 0
+      : usingYt
+        ? ytPlayer.durationMs
+        : activeApp?.duration_ms ?? 0;
 
   const syncRef = useRef({ pos: sourcePosMs, at: performance.now(), playing: isPlaying });
   const [elapsedMs, setElapsedMs] = useState(sourcePosMs);
@@ -255,7 +263,7 @@ export const PlayerBar: React.FC<{ leftOffset?: number }> = ({ leftOffset = 0 })
   useEffect(() => {
     syncRef.current = { pos: sourcePosMs, at: performance.now(), playing: isPlaying };
     setElapsedMs(sourcePosMs);
-  }, [sourcePosMs, isPlaying, activeApp?.title, host?.transport?.file_name]);
+  }, [sourcePosMs, isPlaying, activeApp?.title, host?.transport?.file_name, hostNowPlaying?.title]);
 
   useEffect(() => {
     if (!isPlaying) return;
@@ -272,39 +280,50 @@ export const PlayerBar: React.FC<{ leftOffset?: number }> = ({ leftOffset = 0 })
 
   const title = usingTransport
     ? host?.transport?.file_name ?? currentQueueItem?.title ?? "Playing"
-    : usingYt
-      ? ytPlayer.title || currentQueueItem?.title || "YouTube Music"
-      : activeApp?.title
-        ? activeApp.title
-        : currentQueueItem
-          ? currentQueueItem.title
-          : activeApp
-            ? activeApp.app_name === "Music"
-              ? "Apple Music"
-              : activeApp.app_name
-            : "Nothing playing";
+    : usingRemoteNp
+      ? hostNowPlaying?.title || "Playing"
+      : usingYt
+        ? ytPlayer.title || currentQueueItem?.title || "YouTube Music"
+        : activeApp?.title
+          ? activeApp.title
+          : currentQueueItem
+            ? currentQueueItem.title
+            : activeApp
+              ? activeApp.app_name === "Music"
+                ? "Apple Music"
+                : activeApp.app_name
+              : "Nothing playing";
 
   const subtitle = usingTransport
     ? isPlaying
       ? "Live Broadcast"
       : "Paused"
-    : usingYt
-      ? "YouTube Music · In-App"
-      : activeApp?.title
-        ? [activeApp.artist, activeApp.app_name === "Music" ? "Apple Music" : activeApp.app_name]
-            .filter(Boolean)
-            .join(" · ") || (activeApp.playing ? "Playing" : "Paused")
-        : currentQueueItem
-          ? `Queue · ${musicSourceLabel(currentQueueItem.source)}`
-          : "Spotify / Apple Music";
+    : usingRemoteNp
+      ? [
+          hostNowPlaying?.artist,
+          hostNowPlaying?.source ? musicSourceLabel(hostNowPlaying.source) : "Host",
+        ]
+          .filter(Boolean)
+          .join(" · ")
+      : usingYt
+        ? "YouTube Music · In-App"
+        : activeApp?.title
+          ? [activeApp.artist, activeApp.app_name === "Music" ? "Apple Music" : activeApp.app_name]
+              .filter(Boolean)
+              .join(" · ") || (activeApp.playing ? "Playing" : "Paused")
+          : currentQueueItem
+            ? `Queue · ${musicSourceLabel(currentQueueItem.source)}`
+            : "Spotify / Apple Music";
 
-  const artworkUrl = usingYt
-    ? ytPlayer.videoId
-      ? `https://i.ytimg.com/vi/${ytPlayer.videoId}/hqdefault.jpg`
-      : null
-    : usingMusicApp
-      ? activeApp?.artwork_url ?? null
-      : null;
+  const artworkUrl = usingRemoteNp
+    ? hostNowPlaying?.artwork_url ?? null
+    : usingYt
+      ? ytPlayer.videoId
+        ? `https://i.ytimg.com/vi/${ytPlayer.videoId}/hqdefault.jpg`
+        : null
+      : usingMusicApp
+        ? activeApp?.artwork_url ?? null
+        : null;
   const artworkColor = useArtworkColor(artworkUrl);
   const canPlayPause = usingTransport || usingYt || usingMusicApp || Boolean(currentQueueItem);
   const canSkip = hasQueue || usingMusicApp;

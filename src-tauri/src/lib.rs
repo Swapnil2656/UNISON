@@ -119,6 +119,7 @@ pub fn run() {
             music_apps::seek_music_app,
             music_apps::play_music_track,
             music_apps::open_music_url_bg,
+            music_apps::report_yt_now_playing,
             music_apps::search_apple_music_library,
             music_apps::resolve_music_link,
             spotify::spotify_status,

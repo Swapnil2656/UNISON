@@ -1036,20 +1036,35 @@ pub struct AudioLevelsEvent {
 }
 
 fn current_audio_levels() -> Option<AudioLevelsEvent> {
-    if let Session::Host(host) = &*lock_session() {
-        let a = host.pipeline.stats();
-        let delay_ms = if host.source_kind == crate::commands::SourceKind::File {
-            host.file.as_ref().map_or(proto::PLAYOUT_DELAY_MS, |f| f.playout_delay_ms())
-        } else {
-            proto::PLAYOUT_DELAY_MS
-        };
-        return Some(AudioLevelsEvent {
-            left_db: to_db(a.peak_left),
-            right_db: to_db(a.peak_right),
-            rms_db: to_db(a.rms),
-            spectrum: a.spectrum,
-            delay_ms,
-        });
+    match &*lock_session() {
+        Session::Host(host) => {
+            let a = host.pipeline.stats();
+            let delay_ms = if host.source_kind == crate::commands::SourceKind::File {
+                host.file.as_ref().map_or(proto::PLAYOUT_DELAY_MS, |f| f.playout_delay_ms())
+            } else {
+                proto::PLAYOUT_DELAY_MS
+            };
+            return Some(AudioLevelsEvent {
+                left_db: to_db(a.peak_left),
+                right_db: to_db(a.peak_right),
+                rms_db: to_db(a.rms),
+                spectrum: a.spectrum,
+                delay_ms,
+            });
+        }
+        Session::Client(client) => {
+            let a = client.pipeline.stats();
+            let snap = client.pipeline.snapshot();
+            let delay_ms = snap.buffer_ms.round().clamp(0.0, 600.0) as u64;
+            return Some(AudioLevelsEvent {
+                left_db: to_db(a.peak_left),
+                right_db: to_db(a.peak_right),
+                rms_db: to_db(a.rms),
+                spectrum: a.spectrum,
+                delay_ms,
+            });
+        }
+        _ => {}
     }
     if let Some(mon) = LOCAL_MONITOR.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
         let a = mon.pipeline.stats();
@@ -1103,11 +1118,48 @@ pub fn start_events(app: AppHandle) {
     crate::yt_embed::start_server();
     spawn_audio_levels_emitter(app.clone());
     tauri::async_runtime::spawn(async move {
+        let mut last_broadcast_np: Option<proto::NowPlayingInfo> = None;
+        let mut last_broadcast_at = std::time::Instant::now();
         loop {
-            {
+            let host_np_to_send: Option<(Option<proto::NowPlayingInfo>, bool)> = {
                 let mut guard = lock_session();
                 if let Session::Host(host) = &mut *guard {
                     crate::queue::tick_auto_advance(host);
+                    let np = if let Some(file) = &host.file {
+                        let t = file.transport();
+                        Some(proto::NowPlayingInfo {
+                            title: t.file_name,
+                            artist: None,
+                            source: "file".into(),
+                            playing: t.playing,
+                            position_ms: t.position_ms,
+                            duration_ms: t.duration_ms,
+                            artwork_url: None,
+                        })
+                    } else {
+                        crate::music_apps::current_streaming_now_playing()
+                    };
+                    let changed = np.as_ref().map(|x| (&x.title, &x.artist, x.playing, &x.artwork_url))
+                        != last_broadcast_np.as_ref().map(|x| (&x.title, &x.artist, x.playing, &x.artwork_url));
+                    let due = last_broadcast_at.elapsed() >= Duration::from_secs(2);
+                    if (changed || due) && np.is_some() {
+                        if let Some(ref info) = np {
+                            let _ = host.server.broadcast_message(&Message::NowPlaying(info.clone()));
+                        }
+                        Some((np, true))
+                    } else {
+                        None
+                    }
+                } else {
+                    Some((None, false))
+                }
+            };
+            if let Some((np, is_host)) = host_np_to_send {
+                if is_host {
+                    last_broadcast_np = np;
+                    last_broadcast_at = std::time::Instant::now();
+                } else {
+                    last_broadcast_np = None;
                 }
             }
             crate::queue::spawn_music_queue_tick();
@@ -1123,6 +1175,13 @@ pub fn start_events(app: AppHandle) {
             if let Some(telemetry) = client_telemetry(&status) {
                 let _ = app.emit("client_telemetry", telemetry);
             }
+            let client_np: Option<proto::NowPlayingInfo> = {
+                match &*lock_session() {
+                    Session::Client(c) => c.pipeline.now_playing(),
+                    _ => None,
+                }
+            };
+            let _ = app.emit("now_playing", client_np);
             let _ = app.emit("queue", crate::queue::get_queue());
             let _ = app.emit("status", status);
             tokio::time::sleep(EVENT_INTERVAL).await;

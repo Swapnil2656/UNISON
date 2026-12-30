@@ -524,6 +524,8 @@ pub struct ClientPipeline {
     settings: Arc<Mutex<SpeakerSettings>>,
     packets_received: Arc<AtomicU64>,
     queue: Arc<Mutex<QueueSnapshot>>,
+    now_playing: Arc<Mutex<Option<proto::NowPlayingInfo>>>,
+    stats: Arc<HostStats>,
     last_upload_error: Arc<Mutex<Option<TrackUploadError>>>,
     outgoing: mpsc::Sender<Message>,
     player: PlayerHandle,
@@ -549,6 +551,8 @@ impl ClientPipeline {
         let settings = Arc::new(Mutex::new(SpeakerSettings::default()));
         let packets_received = Arc::new(AtomicU64::new(0));
         let queue = Arc::new(Mutex::new(QueueSnapshot::default()));
+        let now_playing = Arc::new(Mutex::new(None));
+        let stats = Arc::new(HostStats::default());
         let last_upload_error = Arc::new(Mutex::new(None));
         let mut tasks = Vec::new();
 
@@ -561,15 +565,42 @@ impl ClientPipeline {
             let settings = settings.clone();
             let packets_received = packets_received.clone();
             let queue = queue.clone();
+            let now_playing = now_playing.clone();
+            let stats = stats.clone();
             let last_upload_error = last_upload_error.clone();
             let player = player.clone();
             let ring = ring.clone();
             tasks.push(tokio::spawn(async move {
                 let mut opus_dec: Option<OpusDecoder> = None;
+                let mut fft_ring = vec![0.0f32; FFT_SIZE];
+                let mut fft_pos = 0usize;
+                let mut fft_filled = 0usize;
+                let mut feed_stats = |samples: &[f32]| {
+                    record_levels(&stats, samples);
+                    for frame in samples.chunks_exact(2) {
+                        fft_ring[fft_pos] = 0.5 * (frame[0] + frame[1]);
+                        fft_pos = (fft_pos + 1) % FFT_SIZE;
+                        fft_filled = (fft_filled + 1).min(FFT_SIZE);
+                    }
+                    if fft_filled == FFT_SIZE {
+                        let bands = compute_spectrum_32(&fft_ring, fft_pos, proto::DEFAULT_SAMPLE_RATE);
+                        let mut spec = stats.spectrum.lock().unwrap_or_else(|e| e.into_inner());
+                        for (slot, &now) in spec.iter_mut().zip(bands.iter()) {
+                            *slot = now.max(*slot * 0.72);
+                        }
+                    }
+                };
+                let clear_stats = || {
+                    store_f32(&stats.peak_left, 0.0);
+                    store_f32(&stats.peak_right, 0.0);
+                    store_f32(&stats.rms, 0.0);
+                    *stats.spectrum.lock().unwrap_or_else(|e| e.into_inner()) = [0.0; SPECTRUM_BANDS];
+                };
                 while let Some(received) = incoming.recv().await {
                     match received.message {
                         Message::AudioData(packet) => {
                             packets_received.fetch_add(1, Ordering::Relaxed);
+                            feed_stats(&packet.samples);
                             jitter.lock().unwrap().push(packet);
                         }
                         Message::AudioOpus(opus) => {
@@ -584,6 +615,7 @@ impl ClientPipeline {
                                 match dec.decode(&opus.data, proto::FRAMES_PER_CHUNK) {
                                     Ok(samples) => {
                                         packets_received.fetch_add(1, Ordering::Relaxed);
+                                        feed_stats(&samples);
                                         jitter.lock().unwrap().push(AudioPacket {
                                             stream_id: opus.stream_id,
                                             sequence: opus.sequence,
@@ -606,12 +638,17 @@ impl ClientPipeline {
                         Message::QueueState(snapshot) => {
                             *queue.lock().unwrap_or_else(|e| e.into_inner()) = snapshot;
                         }
+                        Message::NowPlaying(info) => {
+                            *now_playing.lock().unwrap_or_else(|e| e.into_inner()) =
+                                (!info.title.trim().is_empty()).then_some(info);
+                        }
                         Message::TrackUploadError(err) => {
                             *last_upload_error.lock().unwrap_or_else(|e| e.into_inner()) = Some(err);
                         }
                         // The host paused, stopped or jumped elsewhere in the
                         // file: what is queued here is no longer wanted.
                         Message::Pause | Message::Stop | Message::Seek(_) => {
+                            clear_stats();
                             jitter.lock().unwrap().clear();
                             ring.lock().unwrap().clear();
                         }
@@ -625,6 +662,7 @@ impl ClientPipeline {
                 }
                 info!("Connection to host ended");
                 connected.store(false, Ordering::Relaxed);
+                clear_stats();
                 sync.lock().unwrap().mark_lost();
                 jitter.lock().unwrap().clear();
                 ring.lock().unwrap().clear();
@@ -728,6 +766,8 @@ impl ClientPipeline {
             settings,
             packets_received,
             queue,
+            now_playing,
+            stats,
             last_upload_error,
             outgoing: outgoing_for_caller,
             player,
@@ -749,6 +789,22 @@ impl ClientPipeline {
     /// Latest collaborative queue state received from the host.
     pub fn queue_snapshot(&self) -> QueueSnapshot {
         self.queue.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// Latest currently-playing track metadata received from the host.
+    pub fn now_playing(&self) -> Option<proto::NowPlayingInfo> {
+        self.now_playing.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// Real-time 32-band FFT + peak/RMS levels computed from the incoming decoded stream.
+    pub fn stats(&self) -> HostAudioStats {
+        HostAudioStats {
+            packets_sent: self.packets_received.load(Ordering::Relaxed),
+            peak_left: load_f32(&self.stats.peak_left),
+            peak_right: load_f32(&self.stats.peak_right),
+            rms: load_f32(&self.stats.rms),
+            spectrum: *self.stats.spectrum.lock().unwrap_or_else(|e| e.into_inner()),
+        }
     }
 
     /// Take the most recent track-upload error returned by the host, if any.

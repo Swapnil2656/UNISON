@@ -35,6 +35,7 @@ pub enum MessageType {
     TrackUploadEnd = 0x46,
     TrackUploadError = 0x47,
     QueueAddMusic = 0x48,
+    NowPlaying = 0x49,
     KeyExchange = 0x50,
     EncryptedFrame = 0x51,
     Error = 0xFF,
@@ -69,6 +70,7 @@ impl MessageType {
             0x46 => Some(Self::TrackUploadEnd),
             0x47 => Some(Self::TrackUploadError),
             0x48 => Some(Self::QueueAddMusic),
+            0x49 => Some(Self::NowPlaying),
             0x50 => Some(Self::KeyExchange),
             0x51 => Some(Self::EncryptedFrame),
             0xFF => Some(Self::Error),
@@ -361,6 +363,24 @@ pub struct QueueAddMusicMessage {
     pub duration_ms: u64,
 }
 
+/// Host's currently playing track metadata broadcast to every listener so
+/// their PlayerBar, banner artwork, ambient glow, and wave ribbon stay in sync.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct NowPlayingInfo {
+    pub title: String,
+    #[serde(default)]
+    pub artist: Option<String>,
+    /// "spotify" | "apple_music" | "youtube_music" | "file" | ""
+    #[serde(default)]
+    pub source: String,
+    pub playing: bool,
+    pub position_ms: u64,
+    pub duration_ms: u64,
+    /// HTTPS artwork URL (preferred, ~60 B) or small data URL (<= 45 KiB).
+    #[serde(default)]
+    pub artwork_url: Option<String>,
+}
+
 /// Remove a track from the collaborative queue
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct QueueRemoveMessage {
@@ -446,6 +466,7 @@ pub enum Message {
     Disconnect,
     QueueState(QueueSnapshot),
     QueueAddMusic(QueueAddMusicMessage),
+    NowPlaying(NowPlayingInfo),
     QueueRemove(QueueRemoveMessage),
     QueueMove(QueueMoveMessage),
     QueueAction(QueueCommand),
@@ -480,6 +501,7 @@ impl Message {
             Message::Disconnect => MessageType::Disconnect,
             Message::QueueState(_) => MessageType::QueueState,
             Message::QueueAddMusic(_) => MessageType::QueueAddMusic,
+            Message::NowPlaying(_) => MessageType::NowPlaying,
             Message::QueueRemove(_) => MessageType::QueueRemove,
             Message::QueueMove(_) => MessageType::QueueMove,
             Message::QueueAction(_) => MessageType::QueueAction,

@@ -8,10 +8,42 @@
 //!   sound capture (or per-app capture on macOS 14.2+).
 
 use serde::{Deserialize, Serialize};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
+use syncspeaker_protocol::NowPlayingInfo;
 use tauri::{AppHandle, Emitter};
 
 static APP_HANDLE: OnceLock<AppHandle> = OnceLock::new();
+static LATEST_APP_NOW_PLAYING: OnceLock<Mutex<Option<NowPlayingInfo>>> = OnceLock::new();
+static LATEST_YT_NOW_PLAYING: OnceLock<Mutex<Option<NowPlayingInfo>>> = OnceLock::new();
+
+fn app_np_slot() -> &'static Mutex<Option<NowPlayingInfo>> {
+    LATEST_APP_NOW_PLAYING.get_or_init(|| Mutex::new(None))
+}
+
+fn yt_np_slot() -> &'static Mutex<Option<NowPlayingInfo>> {
+    LATEST_YT_NOW_PLAYING.get_or_init(|| Mutex::new(None))
+}
+
+/// Called by the embedded YouTube player so listeners receive title, thumbnail,
+/// progress, and play/pause state in real time.
+#[tauri::command]
+pub fn report_yt_now_playing(info: Option<NowPlayingInfo>) {
+    *yt_np_slot().lock().unwrap_or_else(|e| e.into_inner()) =
+        info.filter(|n| !n.title.trim().is_empty());
+}
+
+/// Latest host-side streaming track metadata (YouTube embed > playing app > paused app).
+pub(crate) fn current_streaming_now_playing() -> Option<NowPlayingInfo> {
+    if let Some(yt) = yt_np_slot().lock().unwrap_or_else(|e| e.into_inner()).clone() {
+        if yt.playing {
+            return Some(yt);
+        }
+    }
+    if let Some(app) = app_np_slot().lock().unwrap_or_else(|e| e.into_inner()).clone() {
+        return Some(app);
+    }
+    yt_np_slot().lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
 
 pub(crate) fn set_app_handle(app: AppHandle) {
     let _ = APP_HANDLE.set(app);
@@ -124,6 +156,9 @@ pub struct MusicAppState {
     pub artwork_url: Option<String>,
     /// Playable reference for queuing: `spotify:track:...` or `music:track:<persistent_id>`.
     pub track_uri: Option<String>,
+    /// Compact HTTPS artwork URL (preferred for broadcasting to room listeners).
+    #[serde(default)]
+    pub remote_artwork_url: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -326,6 +361,61 @@ mod macos {
         CACHE.get_or_init(|| Mutex::new(HashMap::new()))
     }
 
+    fn apple_music_art_url_cache() -> &'static Mutex<HashMap<String, String>> {
+        static CACHE: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
+        CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+
+    fn lookup_apple_music_artwork_url(query: &str) -> Option<String> {
+        let q = query.trim();
+        if q.len() < 2 {
+            return None;
+        }
+        if let Ok(cache) = apple_music_art_url_cache().lock() {
+            if let Some(hit) = cache.get(q) {
+                return (!hit.is_empty()).then(|| hit.clone());
+            }
+        }
+        let out = Command::new("curl")
+            .args([
+                "-fsSL",
+                "--max-time",
+                "3",
+                "-G",
+                "--data-urlencode",
+                &format!("term={q}"),
+                "--data-urlencode",
+                "entity=song",
+                "--data-urlencode",
+                "limit=1",
+                "https://itunes.apple.com/search",
+            ])
+            .output()
+            .ok()?;
+        let found = if out.status.success() {
+            serde_json::from_slice::<serde_json::Value>(&out.stdout)
+                .ok()
+                .and_then(|j| {
+                    j.get("results")?
+                        .as_array()?
+                        .first()?
+                        .get("artworkUrl100")?
+                        .as_str()
+                        .map(|u| u.replace("100x100bb", "300x300bb"))
+                })
+                .filter(|u| u.starts_with("https://"))
+        } else {
+            None
+        };
+        if let Ok(mut cache) = apple_music_art_url_cache().lock() {
+            if cache.len() > 64 {
+                cache.clear();
+            }
+            cache.insert(q.to_string(), found.clone().unwrap_or_default());
+        }
+        found
+    }
+
     fn apple_music_url_cache() -> &'static Mutex<HashMap<String, String>> {
         static CACHE: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
         CACHE.get_or_init(|| Mutex::new(HashMap::new()))
@@ -508,6 +598,7 @@ end tell"#;
             position_ms: None,
             artwork_url: None,
             track_uri: None,
+            remote_artwork_url: None,
         }
     }
 
@@ -1164,6 +1255,15 @@ end tell"#
             }
         }
 
+        let remote_artwork_url = if app_name == "Spotify" {
+            raw_art_url.clone().filter(|u| u.starts_with("https://"))
+        } else if let Some(t) = title.as_deref() {
+            let query = format!("{} {}", t, artist.as_deref().unwrap_or("")).trim().to_string();
+            lookup_apple_music_artwork_url(&query)
+        } else {
+            None
+        };
+
         let artwork_url = if app_name == "Spotify" {
             raw_art_url.as_deref().and_then(fetch_spotify_artwork)
         } else if title.is_some() {
@@ -1189,16 +1289,44 @@ end tell"#
             position_ms,
             artwork_url,
             track_uri,
+            remote_artwork_url,
         }
     }
 
     pub fn query_all() -> Vec<MusicAppState> {
         let (spotify_running, music_running) = running_apps();
-        vec![
+        let apps = vec![
             // Spotify returns duration in milliseconds; Apple Music returns seconds.
             query_app("Spotify", 1.0, spotify_running),
             query_app("Music", 1000.0, music_running),
-        ]
+        ];
+        // Cache compact metadata for instant host -> listener NowPlaying broadcast.
+        let picked = apps
+            .iter()
+            .find(|a| a.playing && a.title.is_some())
+            .or_else(|| apps.iter().find(|a| a.running && a.title.is_some()));
+        let np = picked.and_then(|a| {
+            let title = a.title.clone()?;
+            let art = a
+                .remote_artwork_url
+                .clone()
+                .or_else(|| a.artwork_url.clone().filter(|u| u.len() <= 45_000));
+            Some(super::NowPlayingInfo {
+                title,
+                artist: a.artist.clone(),
+                source: if a.app_name == "Spotify" {
+                    "spotify".into()
+                } else {
+                    "apple_music".into()
+                },
+                playing: a.playing,
+                position_ms: a.position_ms.unwrap_or(0),
+                duration_ms: a.duration_ms.unwrap_or(0),
+                artwork_url: art,
+            })
+        });
+        *super::app_np_slot().lock().unwrap_or_else(|e| e.into_inner()) = np;
+        apps
     }
 
     /// Lightweight playback snapshot (no artwork download) for queue auto-advance.

@@ -128,6 +128,7 @@ export interface AppState {
   hostTelemetry: HostTelemetry | null;
   clientTelemetry: ClientTelemetry | null;
   queue: QueueSnapshot;
+  hostNowPlaying: api.NowPlayingInfo | null;
   musicApps: MusicAppState[];
   speakerZones: Record<string, string>;
 
@@ -261,6 +262,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   hostTelemetry: null,
   clientTelemetry: null,
   queue: { items: [], current_id: null },
+  hostNowPlaying: null,
   musicApps: [],
   speakerZones: readJson<Record<string, string>>(ZONES_KEY) ?? {},
 
@@ -309,10 +311,17 @@ export const useAppStore = create<AppState>((set, get) => ({
             set({ status });
             if (status.mode === "idle" && was && was !== "idle" && was !== "starting") {
               // The session ended (stopped here, host gone, or removed)
-              set({ clients: [], hostTelemetry: null, clientTelemetry: null, queue: { items: [], current_id: null } });
+              set({
+                clients: [],
+                hostTelemetry: null,
+                clientTelemetry: null,
+                queue: { items: [], current_id: null },
+                hostNowPlaying: null,
+              });
             }
           }),
           api.onQueue((queue) => set({ queue })),
+          api.onNowPlaying((hostNowPlaying) => set({ hostNowPlaying })),
           api.onLocalMonitor((localMonitor) => set({ localMonitor })),
           api.onClients((clients) => {
             set({ clients });

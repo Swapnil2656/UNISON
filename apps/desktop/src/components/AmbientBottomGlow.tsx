@@ -12,21 +12,25 @@ const DEFAULT_BPM = 124;
  * dynamically colored from the active song's album banner.
  */
 export const AmbientBottomGlow: React.FC = () => {
-  const { status, hostTelemetry, localMonitor, musicApps, queue, ytPlayer } = useAppStore();
+  const { status, hostTelemetry, localMonitor, musicApps, queue, ytPlayer, hostNowPlaying } = useAppStore();
   const beatOriginRef = useRef<number>(typeof performance !== "undefined" ? performance.now() : 0);
 
   const host = status?.host;
+  const client = status?.client;
   const usingTransport = Boolean(host?.transport);
-  const usingYt = !usingTransport && ytPlayer.active;
+  const usingRemoteNp = !usingTransport && Boolean(client) && Boolean(hostNowPlaying?.title);
+  const usingYt = !usingTransport && !usingRemoteNp && ytPlayer.active;
   const currentQueue = queue.items.find((i) => i.id === queue.current_id) ?? null;
   const activeApp = pickActiveMusicApp(musicApps, currentQueue?.source);
-  const artworkUrl = usingYt
-    ? ytPlayer.videoId
-      ? `https://i.ytimg.com/vi/${ytPlayer.videoId}/hqdefault.jpg`
-      : null
-    : !usingTransport
-      ? activeApp?.artwork_url ?? null
-      : null;
+  const artworkUrl = usingRemoteNp
+    ? hostNowPlaying?.artwork_url ?? null
+    : usingYt
+      ? ytPlayer.videoId
+        ? `https://i.ytimg.com/vi/${ytPlayer.videoId}/hqdefault.jpg`
+        : null
+      : !usingTransport
+        ? activeApp?.artwork_url ?? null
+        : null;
   const artworkColor = useArtworkColor(artworkUrl);
 
   const liveRms =
@@ -44,9 +48,11 @@ export const AmbientBottomGlow: React.FC = () => {
   const isPlaying = Boolean(
     usingTransport
       ? host?.transport?.playing
-      : usingYt
-        ? ytPlayer.playing
-        : activeApp?.playing || (liveRms !== null && liveRms > 0.025),
+      : usingRemoteNp
+        ? hostNowPlaying?.playing
+        : usingYt
+          ? ytPlayer.playing
+          : activeApp?.playing || (liveRms !== null && liveRms > 0.025),
   );
 
   const targetRgb: Rgb = artworkColor.rgb ?? DEFAULT_RGB;

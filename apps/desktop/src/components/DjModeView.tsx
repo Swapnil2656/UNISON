@@ -349,52 +349,68 @@ export const DjModeView: React.FC<{ embedded?: boolean; hideSpectrum?: boolean }
     setLocalVolume,
     setLocalMute,
     ytPlayer,
+    hostNowPlaying,
   } = useAppStore();
 
   const host = status?.host;
   const client = status?.client;
   const hasTransport = Boolean(host?.transport);
-  const usingYt = !hasTransport && ytPlayer.active;
+  const usingRemoteNp = !hasTransport && Boolean(client) && Boolean(hostNowPlaying?.title);
+  const usingYt = !hasTransport && !usingRemoteNp && ytPlayer.active;
   const currentQueue = queue.items.find((i) => i.id === queue.current_id) ?? null;
   const activeApp = pickActiveMusicApp(musicApps, currentQueue?.source);
   const isPlaying = hasTransport
     ? Boolean(host?.transport?.playing)
-    : usingYt
-      ? ytPlayer.playing
-      : Boolean(activeApp?.playing);
+    : usingRemoteNp
+      ? Boolean(hostNowPlaying?.playing)
+      : usingYt
+        ? ytPlayer.playing
+        : Boolean(activeApp?.playing);
 
   const trackTitle = hasTransport
     ? host?.transport?.file_name ?? currentQueue?.title ?? "Live Mix"
-    : usingYt
-      ? ytPlayer.title || currentQueue?.title || "YouTube Music"
-      : activeApp?.title ?? currentQueue?.title ?? "No Track";
+    : usingRemoteNp
+      ? hostNowPlaying?.title || "Playing"
+      : usingYt
+        ? ytPlayer.title || currentQueue?.title || "YouTube Music"
+        : activeApp?.title ?? currentQueue?.title ?? "No Track";
   const trackSub = hasTransport
     ? "LIVE BROADCAST"
+    : usingRemoteNp
+      ? [hostNowPlaying?.artist, hostNowPlaying?.source?.toUpperCase() || "HOST"]
+          .filter(Boolean)
+          .join(" // ")
+      : usingYt
+        ? "YOUTUBE MUSIC // IN-APP"
+        : activeApp
+          ? [activeApp.artist, activeApp.app_name === "Music" ? "APPLE MUSIC" : activeApp.app_name.toUpperCase()]
+              .filter(Boolean)
+              .join(" // ")
+          : "PRESS PLAY IN SPOTIFY OR MUSIC";
+  const artworkUrl = usingRemoteNp
+    ? hostNowPlaying?.artwork_url ?? null
     : usingYt
-      ? "YOUTUBE MUSIC // IN-APP"
-      : activeApp
-        ? [activeApp.artist, activeApp.app_name === "Music" ? "APPLE MUSIC" : activeApp.app_name.toUpperCase()]
-            .filter(Boolean)
-            .join(" // ")
-        : "PRESS PLAY IN SPOTIFY OR MUSIC";
-  const artworkUrl = usingYt
-    ? ytPlayer.videoId
-      ? `https://i.ytimg.com/vi/${ytPlayer.videoId}/hqdefault.jpg`
-      : null
-    : !hasTransport
-      ? activeApp?.artwork_url ?? null
-      : null;
+      ? ytPlayer.videoId
+        ? `https://i.ytimg.com/vi/${ytPlayer.videoId}/hqdefault.jpg`
+        : null
+      : !hasTransport
+        ? activeApp?.artwork_url ?? null
+        : null;
 
   const posMs = hasTransport
     ? hostTelemetry?.position_ms ?? host?.transport?.position_ms ?? 0
-    : usingYt
-      ? ytPlayer.positionMs
-      : activeApp?.position_ms ?? 0;
+    : usingRemoteNp
+      ? hostNowPlaying?.position_ms ?? 0
+      : usingYt
+        ? ytPlayer.positionMs
+        : activeApp?.position_ms ?? 0;
   const durMs = hasTransport
     ? hostTelemetry?.duration_ms ?? host?.transport?.duration_ms ?? 0
-    : usingYt
-      ? ytPlayer.durationMs
-      : activeApp?.duration_ms ?? 0;
+    : usingRemoteNp
+      ? hostNowPlaying?.duration_ms ?? 0
+      : usingYt
+        ? ytPlayer.durationMs
+        : activeApp?.duration_ms ?? 0;
 
   const syncRef = useRef({ pos: posMs, at: performance.now() });
   const [elapsedMs, setElapsedMs] = useState(posMs);

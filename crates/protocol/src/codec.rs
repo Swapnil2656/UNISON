@@ -177,6 +177,11 @@ fn encode_payload(msg: &Message) -> Result<Vec<u8>, ProtocolError> {
                 .map_err(|e| ProtocolError::InvalidPayload(e.to_string()))?;
             buf.write_all(&json)?;
         }
+        Message::NowPlaying(np) => {
+            let json = serde_json::to_vec(np)
+                .map_err(|e| ProtocolError::InvalidPayload(e.to_string()))?;
+            buf.write_all(&json)?;
+        }
         Message::QueueRemove(r) => {
             let json = serde_json::to_vec(r)
                 .map_err(|e| ProtocolError::InvalidPayload(e.to_string()))?;
@@ -413,6 +418,11 @@ fn decode_payload(msg_type: MessageType, payload: &[u8]) -> Result<Message, Prot
             let m: QueueAddMusicMessage = serde_json::from_slice(payload)
                 .map_err(|e| ProtocolError::InvalidPayload(e.to_string()))?;
             Ok(Message::QueueAddMusic(m))
+        }
+        MessageType::NowPlaying => {
+            let np: NowPlayingInfo = serde_json::from_slice(payload)
+                .map_err(|e| ProtocolError::InvalidPayload(e.to_string()))?;
+            Ok(Message::NowPlaying(np))
         }
         MessageType::QueueRemove => {
             let r: QueueRemoveMessage = serde_json::from_slice(payload)
@@ -740,6 +750,21 @@ mod tests {
         match decoded {
             Message::QueueAddMusic(m) => assert_eq!(m, add_music),
             _ => panic!("Expected QueueAddMusic"),
+        }
+
+        let np = NowPlayingInfo {
+            title: "Iraada".into(),
+            artist: Some("NIYAM".into()),
+            source: "spotify".into(),
+            playing: true,
+            position_ms: 42_000,
+            duration_ms: 258_000,
+            artwork_url: Some("https://i.scdn.co/image/abc123".into()),
+        };
+        let (decoded, _) = decode(&encode(&Message::NowPlaying(np.clone())).unwrap()).unwrap();
+        match decoded {
+            Message::NowPlaying(got) => assert_eq!(got, np),
+            _ => panic!("Expected NowPlaying"),
         }
 
         let chunk = TrackUploadChunk {

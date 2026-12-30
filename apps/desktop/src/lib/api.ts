@@ -360,8 +360,20 @@ export const onClientTelemetry = (handler: (t: ClientTelemetry) => void) =>
   listen<ClientTelemetry>("client_telemetry", (e) => handler(e.payload));
 export const onLanHost = (handler: (host: DiscoveredHostInfo) => void) =>
   listen<DiscoveredHostInfo>("lan_host", (e) => handler(e.payload));
+export interface NowPlayingInfo {
+  title: string;
+  artist?: string | null;
+  source: string;
+  playing: boolean;
+  position_ms: number;
+  duration_ms: number;
+  artwork_url?: string | null;
+}
+
 export const onQueue = (handler: (queue: QueueSnapshot) => void) =>
   listen<QueueSnapshot>("queue", (e) => handler(e.payload));
+export const onNowPlaying = (handler: (np: NowPlayingInfo | null) => void) =>
+  listen<NowPlayingInfo | null>("now_playing", (e) => handler(e.payload));
 export interface YtPlayPayload {
   video_id: string;
   title: string;
@@ -399,6 +411,8 @@ export const seekMusicApp = (appName: string, positionMs: number) =>
 export const playMusicTrack = (source: string, uri: string, title?: string) =>
   invoke<void>("play_music_track", { source, uri, title: title ?? null });
 export const openMusicUrlBg = (url: string) => invoke<void>("open_music_url_bg", { url });
+export const reportYtNowPlaying = (info: NowPlayingInfo | null) =>
+  invoke<void>("report_yt_now_playing", { info });
 export const searchAppleMusicLibrary = (query: string) =>
   invoke<MusicTrackInfo[]>("search_apple_music_library", { query });
 export const resolveMusicLink = (url: string) => invoke<MusicTrackInfo>("resolve_music_link", { url });
