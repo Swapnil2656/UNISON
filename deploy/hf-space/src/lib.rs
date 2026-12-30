@@ -15,6 +15,8 @@
 //! When session encryption is enabled, the relay only sees opaque
 //! `EncryptedFrame` ciphertext.
 
+pub mod community;
+
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
@@ -54,6 +56,11 @@ type Rooms = Arc<Mutex<HashMap<String, Room>>>;
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Install the `ring` crypto provider once so `wss://` (rustls 0.23) never panics.
+fn ensure_tls_provider() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
 }
 
 fn valid_code(code: &str) -> bool {
@@ -109,16 +116,18 @@ impl RelayServer {
             .await
             .with_context(|| format!("Could not bind relay server to {bind_addr}"))?;
         let addr = listener.local_addr()?;
-        info!("SyncSpeaker WS relay listening on {}", addr);
+        info!("Unison WS relay listening on {}", addr);
 
         let rooms: Rooms = Arc::new(Mutex::new(HashMap::new()));
+        let community = community::CommunityStore::default();
         let task = tokio::spawn(async move {
             loop {
                 match listener.accept().await {
                     Ok((stream, peer)) => {
                         let rooms = rooms.clone();
+                        let community = community.clone();
                         tokio::spawn(async move {
-                            if let Err(e) = handle_ws_conn(stream, rooms).await {
+                            if let Err(e) = handle_ws_conn(stream, rooms, community).await {
                                 warn!("Relay connection from {peer} ended: {e:#}");
                             }
                         });
@@ -178,10 +187,14 @@ fn is_plain_http_health_check(raw: &[u8]) -> Option<bool> {
     Some(is_head)
 }
 
-async fn handle_ws_conn(mut stream: TcpStream, rooms: Rooms) -> Result<()> {
+async fn handle_ws_conn(
+    mut stream: TcpStream,
+    rooms: Rooms,
+    community: community::CommunityStore,
+) -> Result<()> {
     let _ = stream.set_nodelay(true);
 
-    // Peek before WebSocket upgrade so plain HTTP health probes succeed.
+    // Peek before WebSocket upgrade so plain HTTP health probes and community API work.
     let mut peek_buf = [0u8; 2048];
     if let Ok(Ok(n)) = tokio::time::timeout(
         std::time::Duration::from_secs(5),
@@ -189,6 +202,10 @@ async fn handle_ws_conn(mut stream: TcpStream, rooms: Rooms) -> Result<()> {
     )
     .await
     {
+        if community::is_api_request(&peek_buf[..n]) {
+            community::handle_http_api(&mut stream, &community).await;
+            return Ok(());
+        }
         if let Some(is_head) = is_plain_http_health_check(&peek_buf[..n]) {
             // Drain the HTTP request before closing so TCP sends FIN, not RST.
             let mut drain = vec![0u8; n];
@@ -400,6 +417,7 @@ pub async fn run_host_bridge(
     local_port: u16,
     on_connected: impl FnOnce() + Send,
 ) -> Result<()> {
+    ensure_tls_provider();
     let base = normalize_relay_url(relay_base_url)?;
     let url = format!("{base}/host/{code}");
     let (ws, _) = connect_async(&url)
@@ -520,9 +538,82 @@ impl Drop for ClientBridge {
     }
 }
 
+/// Fire-and-forget wake-up ping to `<relay_base_url>/health` over TLS/TCP.
+///
+/// Reuses the existing `tokio-tungstenite` + `rustls` stack (zero extra HTTP
+/// dependencies, zero webview CSP changes). Wakes sleeping free-tier relays
+/// like Render in the background while silently ignoring offline/non-101 replies.
+pub async fn prewarm_relay(relay_base_url: &str) {
+    ensure_tls_provider();
+    let Ok(base) = normalize_relay_url(relay_base_url) else {
+        return;
+    };
+    let url = format!("{base}/health");
+    let _ = tokio::time::timeout(
+        std::time::Duration::from_secs(60),
+        connect_async(&url),
+    )
+    .await;
+}
+
+/// Open an outbound WebSocket to `<relay_base_url>/join/<code>` with gentle
+/// cold-start retries (useful for sleeping free-tier relays like Render, which
+/// take ~30–60 s to wake up on the first request).
+pub async fn open_client_bridge_with_retry(relay_base_url: &str, code: &str) -> Result<ClientBridge> {
+    let delays_s = [0u64, 3, 6, 10, 15];
+    let mut last_err = None;
+    for (i, delay) in delays_s.iter().enumerate() {
+        if *delay > 0 {
+            tokio::time::sleep(std::time::Duration::from_secs(*delay)).await;
+        }
+        match open_client_bridge(relay_base_url, code).await {
+            Ok(bridge) => return Ok(bridge),
+            Err(e) => {
+                warn!("WSS relay join attempt {}/{} failed: {e:#}", i + 1, delays_s.len());
+                last_err = Some(e);
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| anyhow::anyhow!("Could not reach WSS relay")))
+}
+
+/// Host bridge wrapper with cold-start retries for sleeping free-tier relays.
+pub async fn run_host_bridge_with_retry(
+    relay_base_url: &str,
+    code: &str,
+    local_port: u16,
+    mut on_connected: impl FnMut() + Send,
+) -> Result<()> {
+    let delays_s = [0u64, 3, 6, 10, 15];
+    let mut last_err = None;
+    for (i, delay) in delays_s.iter().enumerate() {
+        if *delay > 0 {
+            tokio::time::sleep(std::time::Duration::from_secs(*delay)).await;
+        }
+        let mut connected = false;
+        let res = run_host_bridge(relay_base_url, code, local_port, || {
+            connected = true;
+            on_connected();
+        })
+        .await;
+        match res {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                if connected {
+                    return Err(e);
+                }
+                warn!("WSS relay host attempt {}/{} failed: {e:#}", i + 1, delays_s.len());
+                last_err = Some(e);
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| anyhow::anyhow!("Could not reach WSS relay")))
+}
+
 /// Open an outbound WebSocket to `<relay_base_url>/join/<code>` and expose it
 /// as a local loopback TCP port for `StreamClient::connect("127.0.0.1", port, code)`.
 pub async fn open_client_bridge(relay_base_url: &str, code: &str) -> Result<ClientBridge> {
+    ensure_tls_provider();
     let base = normalize_relay_url(relay_base_url)?;
     let url = format!("{base}/join/{code}");
     let (ws, _) = connect_async(&url)
@@ -570,10 +661,10 @@ pub async fn open_client_bridge(relay_base_url: &str, code: &str) -> Result<Clie
             let _ = tcp_w.shutdown().await;
         });
 
-        let _ = tokio::select! {
+        tokio::select! {
             _ = to_ws => {}
             _ = to_tcp => {}
-        };
+        }
     });
 
     Ok(ClientBridge { local_port, task })
