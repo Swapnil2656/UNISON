@@ -42,6 +42,11 @@ CREATE TABLE IF NOT EXISTS community_playlists (
     created_at_unix BIGINT NOT NULL,
     delete_token    TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS community_playlist_likes (
+    playlist_id     TEXT NOT NULL REFERENCES community_playlists(id) ON DELETE CASCADE,
+    voter_id        TEXT NOT NULL,
+    PRIMARY KEY (playlist_id, voter_id)
+);
 CREATE INDEX IF NOT EXISTS idx_community_playlists_created
     ON community_playlists (created_at_unix DESC);
 CREATE INDEX IF NOT EXISTS idx_community_playlists_likes
@@ -70,6 +75,8 @@ pub struct CommunityPlaylist {
     pub tags: Vec<String>,
     #[serde(default)]
     pub likes: u64,
+    #[serde(default)]
+    pub liked_by_me: bool,
     pub created_at_unix: u64,
     pub tracks: Vec<CommunityTrack>,
 }
@@ -79,6 +86,8 @@ struct StoredEntry {
     playlist: CommunityPlaylist,
     #[serde(default)]
     delete_token: String,
+    #[serde(default)]
+    liked_by: Vec<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -244,9 +253,16 @@ impl CommunityStore {
         }
     }
 
-    async fn list(&self, query: &str, tag: &str, sort: &str) -> Result<Vec<CommunityPlaylist>, String> {
+    async fn list(
+        &self,
+        query: &str,
+        tag: &str,
+        sort: &str,
+        voter_id: &str,
+    ) -> Result<Vec<CommunityPlaylist>, String> {
         let q = query.trim().to_ascii_lowercase();
         let t = tag.trim().to_ascii_lowercase();
+        let voter = clean_voter_id(voter_id);
 
         match &self.backend {
             Backend::Postgres { client, .. } => {
@@ -255,28 +271,32 @@ impl CommunityStore {
                 let pg = guard.as_ref().ok_or("Database unavailable.")?;
 
                 let order_sql = if sort == "top" {
-                    "ORDER BY likes DESC, created_at_unix DESC"
+                    "ORDER BY p.likes DESC, p.created_at_unix DESC"
                 } else {
-                    "ORDER BY created_at_unix DESC"
+                    "ORDER BY p.created_at_unix DESC"
                 };
                 let like_pattern = format!("%{q}%");
                 let sql = format!(
-                    "SELECT id, name, description, author, tags, tracks, likes, created_at_unix
-                     FROM community_playlists
+                    "SELECT p.id, p.name, p.description, p.author, p.tags, p.tracks, p.likes, p.created_at_unix,
+                            ($5 <> '' AND EXISTS (
+                                SELECT 1 FROM community_playlist_likes l
+                                WHERE l.playlist_id = p.id AND l.voter_id = $5
+                            )) AS liked_by_me
+                     FROM community_playlists p
                      WHERE ($1 = '' OR EXISTS (
-                            SELECT 1 FROM jsonb_array_elements_text(tags) tg
+                            SELECT 1 FROM jsonb_array_elements_text(p.tags) tg
                             WHERE lower(tg) = $1
                         ))
-                       AND ($2 = '' OR lower(name) LIKE $3
-                            OR lower(description) LIKE $3
-                            OR lower(author) LIKE $3
-                            OR lower(tags::text) LIKE $3
-                            OR lower(tracks::text) LIKE $3)
+                       AND ($2 = '' OR lower(p.name) LIKE $3
+                            OR lower(p.description) LIKE $3
+                            OR lower(p.author) LIKE $3
+                            OR lower(p.tags::text) LIKE $3
+                            OR lower(p.tracks::text) LIKE $3)
                      {order_sql}
                      LIMIT $4"
                 );
                 let rows = pg
-                    .query(&sql, &[&t, &q, &like_pattern, &MAX_LIST_RESULTS])
+                    .query(&sql, &[&t, &q, &like_pattern, &MAX_LIST_RESULTS, &voter])
                     .await
                     .map_err(|e| format!("Database query failed: {e}"))?;
 
@@ -294,6 +314,7 @@ impl CommunityStore {
                             tracks: serde_json::from_value(tracks_val).unwrap_or_default(),
                             likes: row.get::<_, i64>(6).max(0) as u64,
                             created_at_unix: row.get::<_, i64>(7).max(0) as u64,
+                            liked_by_me: row.get(8),
                         }
                     })
                     .collect())
@@ -302,8 +323,8 @@ impl CommunityStore {
                 let guard = inner.lock().unwrap_or_else(|e| e.into_inner());
                 let mut out: Vec<CommunityPlaylist> = guard
                     .iter()
-                    .map(|e| &e.playlist)
-                    .filter(|p| {
+                    .filter(|e| {
+                        let p = &e.playlist;
                         if !t.is_empty() && !p.tags.iter().any(|x| x.to_ascii_lowercase() == t) {
                             return false;
                         }
@@ -322,7 +343,11 @@ impl CommunityStore {
                                         .is_some_and(|a| a.to_ascii_lowercase().contains(&q))
                             })
                     })
-                    .cloned()
+                    .map(|e| {
+                        let mut p = e.playlist.clone();
+                        p.liked_by_me = !voter.is_empty() && e.liked_by.iter().any(|v| v == &voter);
+                        p
+                    })
                     .collect();
 
                 if sort == "top" {
@@ -375,6 +400,7 @@ impl CommunityStore {
                 guard.push(StoredEntry {
                     playlist: playlist.clone(),
                     delete_token: delete_token.clone(),
+                    liked_by: Vec::new(),
                 });
                 if guard.len() > MAX_LOCAL_PLAYLISTS {
                     if let Some((idx, _)) = guard
@@ -391,30 +417,79 @@ impl CommunityStore {
         }
     }
 
-    async fn like(&self, id: &str) -> Result<Option<u64>, String> {
+    /// Toggle like once per anonymous `voter_id` (enforced via Postgres PRIMARY KEY).
+    async fn toggle_like(&self, id: &str, voter_id: &str) -> Result<Option<(u64, bool)>, String> {
+        let voter = clean_voter_id(voter_id);
+        if voter.is_empty() {
+            return Err("Missing voter ID.".into());
+        }
         match &self.backend {
             Backend::Postgres { client, .. } => {
                 self.ensure_pg_client().await?;
                 let guard = client.read().await;
                 let pg = guard.as_ref().ok_or("Database unavailable.")?;
-                let row = pg
-                    .query_opt(
-                        "UPDATE community_playlists SET likes = likes + 1 WHERE id = $1 RETURNING likes",
-                        &[&id],
+
+                // Verify playlist exists first.
+                let exists = pg
+                    .query_opt("SELECT 1 FROM community_playlists WHERE id = $1", &[&id])
+                    .await
+                    .map_err(|e| format!("Database lookup failed: {e}"))?;
+                if exists.is_none() {
+                    return Ok(None);
+                }
+
+                // Try removing an existing like first; if none existed, insert atomically.
+                let deleted = pg
+                    .execute(
+                        "DELETE FROM community_playlist_likes WHERE playlist_id = $1 AND voter_id = $2",
+                        &[&id, &voter],
                     )
                     .await
-                    .map_err(|e| format!("Database like failed: {e}"))?;
-                Ok(row.map(|r| r.get::<_, i64>(0).max(0) as u64))
+                    .map_err(|e| format!("Database unlike failed: {e}"))?;
+
+                let (liked, delta): (bool, i64) = if deleted > 0 {
+                    (false, -1)
+                } else {
+                    let inserted = pg
+                        .execute(
+                            "INSERT INTO community_playlist_likes (playlist_id, voter_id)
+                             VALUES ($1, $2) ON CONFLICT DO NOTHING",
+                            &[&id, &voter],
+                        )
+                        .await
+                        .map_err(|e| format!("Database like failed: {e}"))?;
+                    (true, if inserted > 0 { 1 } else { 0 })
+                };
+
+                let row = pg
+                    .query_one(
+                        "UPDATE community_playlists
+                         SET likes = GREATEST(0, likes + $2)
+                         WHERE id = $1
+                         RETURNING likes",
+                        &[&id, &delta],
+                    )
+                    .await
+                    .map_err(|e| format!("Database like update failed: {e}"))?;
+                Ok(Some((row.get::<_, i64>(0).max(0) as u64, liked)))
             }
             Backend::File { inner, path } => {
                 let mut guard = inner.lock().unwrap_or_else(|e| e.into_inner());
                 let Some(entry) = guard.iter_mut().find(|e| e.playlist.id == id) else {
                     return Ok(None);
                 };
-                entry.playlist.likes = entry.playlist.likes.saturating_add(1);
+                let liked = if let Some(pos) = entry.liked_by.iter().position(|v| v == &voter) {
+                    entry.liked_by.remove(pos);
+                    entry.playlist.likes = entry.playlist.likes.saturating_sub(1);
+                    false
+                } else {
+                    entry.liked_by.push(voter);
+                    entry.playlist.likes = entry.playlist.likes.saturating_add(1);
+                    true
+                };
                 let likes = entry.playlist.likes;
                 Self::persist_file(path, &guard);
-                Ok(Some(likes))
+                Ok(Some((likes, liked)))
             }
         }
     }
@@ -531,11 +606,26 @@ fn validate_and_build(req: PublishRequest) -> Result<(CommunityPlaylist, String)
         author,
         tags,
         likes: 0,
+        liked_by_me: false,
         created_at_unix: now_unix(),
         tracks,
     };
     let delete_token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
     Ok((playlist, delete_token))
+}
+
+fn clean_voter_id(raw: &str) -> String {
+    let s: String = raw
+        .trim()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .take(80)
+        .collect();
+    if s.len() < 8 {
+        String::new()
+    } else {
+        s
+    }
 }
 
 fn now_unix() -> u64 {
@@ -634,7 +724,7 @@ async fn write_json(stream: &mut TcpStream, status: u16, reason: &str, body: &st
          Content-Type: application/json; charset=utf-8\r\n\
          Access-Control-Allow-Origin: *\r\n\
          Access-Control-Allow-Methods: GET, POST, DELETE, OPTIONS\r\n\
-         Access-Control-Allow-Headers: Content-Type, X-Delete-Token\r\n\
+         Access-Control-Allow-Headers: Content-Type, X-Delete-Token, X-Voter-Id\r\n\
          Cache-Control: no-store\r\n\
          Content-Length: {}\r\n\
          Connection: close\r\n\r\n{body}",
@@ -685,6 +775,7 @@ pub async fn handle_http_api(stream: &mut TcpStream, store: &CommunityStore) {
 
     let mut content_length = 0usize;
     let mut delete_token = String::new();
+    let mut voter_header = String::new();
     for line in lines {
         if let Some((k, v)) = line.split_once(':') {
             let kl = k.trim().to_ascii_lowercase();
@@ -692,6 +783,8 @@ pub async fn handle_http_api(stream: &mut TcpStream, store: &CommunityStore) {
                 content_length = v.trim().parse::<usize>().unwrap_or(0);
             } else if kl == "x-delete-token" {
                 delete_token = v.trim().to_string();
+            } else if kl == "x-voter-id" {
+                voter_header = v.trim().to_string();
             }
         }
     }
@@ -735,7 +828,9 @@ pub async fn handle_http_api(stream: &mut TcpStream, store: &CommunityStore) {
             let q = parse_query_param(query, "q");
             let tag = parse_query_param(query, "tag");
             let sort = parse_query_param(query, "sort");
-            match store.list(&q, &tag, &sort).await {
+            let voter_q = parse_query_param(query, "voter_id");
+            let voter = if voter_q.is_empty() { &voter_header } else { &voter_q };
+            match store.list(&q, &tag, &sort, voter).await {
                 Ok(playlists) => {
                     let json = serde_json::json!({
                         "storage": store.storage_kind(),
@@ -777,19 +872,37 @@ pub async fn handle_http_api(stream: &mut TcpStream, store: &CommunityStore) {
                 }
             }
         }
-        ("POST", ["api", "playlists", id, "like"]) => match store.like(id).await {
-            Ok(Some(likes)) => {
-                let json = serde_json::json!({ "id": id, "likes": likes }).to_string();
-                write_json(stream, 200, "OK", &json).await;
+        ("POST", ["api", "playlists", id, "like"]) => {
+            let body_voter = serde_json::from_slice::<serde_json::Value>(body)
+                .ok()
+                .and_then(|v| v.get("voter_id").and_then(|s| s.as_str()).map(str::to_string))
+                .unwrap_or_default();
+            let voter = if !body_voter.trim().is_empty() {
+                body_voter
+            } else {
+                voter_header.clone()
+            };
+            match store.toggle_like(id, &voter).await {
+                Ok(Some((likes, liked))) => {
+                    let json = serde_json::json!({
+                        "id": id,
+                        "likes": likes,
+                        "liked": liked
+                    })
+                    .to_string();
+                    write_json(stream, 200, "OK", &json).await;
+                }
+                Ok(None) => {
+                    write_json(stream, 404, "Not Found", r#"{"error":"Playlist not found."}"#).await;
+                }
+                Err(msg) => {
+                    let code = if msg.contains("Missing voter") { 400 } else { 503 };
+                    let reason = if code == 400 { "Bad Request" } else { "Service Unavailable" };
+                    let json = serde_json::json!({ "error": msg }).to_string();
+                    write_json(stream, code, reason, &json).await;
+                }
             }
-            Ok(None) => {
-                write_json(stream, 404, "Not Found", r#"{"error":"Playlist not found."}"#).await;
-            }
-            Err(msg) => {
-                let json = serde_json::json!({ "error": msg }).to_string();
-                write_json(stream, 503, "Service Unavailable", &json).await;
-            }
-        },
+        }
         ("DELETE", ["api", "playlists", id]) => match store.delete(id, &delete_token).await {
             Ok(()) => write_json(stream, 200, "OK", r#"{"ok":true}"#).await,
             Err((403, msg)) => {
@@ -855,14 +968,19 @@ mod tests {
             .unwrap();
 
         assert_eq!(created.tags, vec!["chill", "party"]);
-        assert_eq!(store.list("late", "", "new").await.unwrap().len(), 1);
-        assert_eq!(store.list("", "party", "new").await.unwrap().len(), 1);
-        assert!(store.list("nope", "", "new").await.unwrap().is_empty());
+        assert_eq!(store.list("late", "", "new", "device-abc123").await.unwrap().len(), 1);
+        assert_eq!(store.list("", "party", "new", "device-abc123").await.unwrap().len(), 1);
+        assert!(store.list("nope", "", "new", "device-abc123").await.unwrap().is_empty());
 
-        assert_eq!(store.like(&created.id).await.unwrap(), Some(1));
+        // Toggle like ON once per voter, second click toggles OFF (never inflates past 1).
+        assert_eq!(store.toggle_like(&created.id, "device-abc123").await.unwrap(), Some((1, true)));
+        assert!(store.list("", "", "new", "device-abc123").await.unwrap()[0].liked_by_me);
+        assert!(!store.list("", "", "new", "device-other456").await.unwrap()[0].liked_by_me);
+        assert_eq!(store.toggle_like(&created.id, "device-other456").await.unwrap(), Some((2, true)));
+        assert_eq!(store.toggle_like(&created.id, "device-abc123").await.unwrap(), Some((1, false)));
         assert!(store.delete(&created.id, "wrong").await.is_err());
         assert!(store.delete(&created.id, &token).await.is_ok());
-        assert!(store.list("", "", "new").await.unwrap().is_empty());
+        assert!(store.list("", "", "new", "device-abc123").await.unwrap().is_empty());
         let _ = std::fs::remove_file(path);
     }
 

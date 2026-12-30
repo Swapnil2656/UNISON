@@ -456,6 +456,7 @@ export interface CommunityPlaylist {
   author: string;
   tags: string[];
   likes: number;
+  liked_by_me?: boolean;
   created_at_unix: number;
   tracks: PlaylistTrack[];
 }
@@ -501,7 +502,10 @@ export const communityPublishPlaylist = (playlistId: string, relayUrl?: string |
     relayUrl: relayUrl || null,
   });
 export const communityLikePlaylist = (id: string, relayUrl?: string | null) =>
-  invoke<number>("community_like_playlist", { id, relayUrl: relayUrl || null });
+  invoke<{ likes: number; liked: boolean }>("community_like_playlist", {
+    id,
+    relayUrl: relayUrl || null,
+  });
 export const communityUnpublishPlaylist = (playlistId: string, relayUrl?: string | null) =>
   invoke<SavedPlaylist>("community_unpublish_playlist", {
     playlistId,

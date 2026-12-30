@@ -51,8 +51,16 @@ pub struct CommunityPlaylistDto {
     pub tags: Vec<String>,
     #[serde(default)]
     pub likes: u64,
+    #[serde(default)]
+    pub liked_by_me: bool,
     pub created_at_unix: u64,
     pub tracks: Vec<PlaylistTrack>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct LikeToggleResponse {
+    pub likes: u64,
+    pub liked: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -75,6 +83,33 @@ fn playlists_path() -> PathBuf {
         .map(PathBuf::from)
         .unwrap_or_else(std::env::temp_dir);
     base.join(".config").join("unison").join("playlists.json")
+}
+
+/// Persistent anonymous per-device ID used so Community likes toggle cleanly
+/// (1 like per device) without requiring user accounts.
+fn voter_id() -> String {
+    let base = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    let path = base.join(".config").join("unison").join("voter_id");
+    if let Ok(existing) = std::fs::read_to_string(&path) {
+        let trimmed = existing.trim();
+        if trimmed.len() >= 16 {
+            return trimmed.to_string();
+        }
+    }
+    let id = format!("u-{}", Uuid::new_v4().simple());
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if std::fs::write(&path, &id).is_ok() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+        }
+    }
+    id
 }
 
 fn load_saved() -> Vec<SavedPlaylist> {
@@ -336,6 +371,7 @@ pub async fn community_list_playlists(
     let q = query.unwrap_or_default();
     let t = tag.unwrap_or_default();
     let s = sort.unwrap_or_else(|| "new".into());
+    let vid = voter_id();
 
     tokio::task::spawn_blocking(move || {
         let out = Command::new("curl")
@@ -352,6 +388,8 @@ pub async fn community_list_playlists(
                 &format!("tag={t}"),
                 "--data-urlencode",
                 &format!("sort={s}"),
+                "--data-urlencode",
+                &format!("voter_id={vid}"),
                 &endpoint,
             ])
             .output();
@@ -502,19 +540,35 @@ pub async fn community_publish_playlist(
 pub async fn community_like_playlist(
     id: String,
     relay_url: Option<String>,
-) -> Result<u64, String> {
+) -> Result<LikeToggleResponse, String> {
     let base = ws_to_http_base(relay_url.as_deref().unwrap_or(""));
     let endpoint = format!("{base}/api/playlists/{id}/like");
+    let vid = voter_id();
+    let payload = serde_json::json!({ "voter_id": vid }).to_string();
     tokio::task::spawn_blocking(move || {
         let out = Command::new("curl")
-            .args(["-sS", "--max-time", "10", "-X", "POST", &endpoint])
+            .args([
+                "-sS",
+                "--max-time",
+                "10",
+                "-X",
+                "POST",
+                "-H",
+                "Content-Type: application/json",
+                "-d",
+                &payload,
+                &endpoint,
+            ])
             .output()
             .map_err(|e| format!("Could not like playlist: {e}"))?;
         let val: serde_json::Value = serde_json::from_slice(&out.stdout)
             .map_err(|_| "Could not reach community server.".to_string())?;
-        val.get("likes")
+        let likes = val
+            .get("likes")
             .and_then(|l| l.as_u64())
-            .ok_or_else(|| "Playlist not found.".to_string())
+            .ok_or_else(|| "Playlist not found.".to_string())?;
+        let liked = val.get("liked").and_then(|b| b.as_bool()).unwrap_or(true);
+        Ok(LikeToggleResponse { likes, liked })
     })
     .await
     .map_err(|e| format!("Like task failed: {e}"))?
