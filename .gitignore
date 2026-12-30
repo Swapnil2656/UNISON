@@ -18,6 +18,7 @@ dist/
 
 # Tauri build
 src-tauri/target/
+deploy/hf-space/target/
 
 # Test artifacts
 *.wav
