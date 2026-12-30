@@ -2,6 +2,7 @@ import React, { useState } from "react";
 import {
   Activity,
   Check,
+  Compass,
   Copy,
   Gauge,
   HelpCircle,
@@ -172,6 +173,13 @@ export const Sidebar: React.FC<SidebarProps> = ({ open, onMouseEnter, onMouseLea
           icon={<ListMusic className="w-4 h-4 shrink-0" />}
           label="Queue"
           badge={queue.items.length || undefined}
+        />
+        <NavItem
+          expanded={open}
+          active={view === "community"}
+          onClick={go("community")}
+          icon={<Compass className="w-4 h-4 shrink-0" />}
+          label="Community"
         />
         <NavItem
           expanded={open}

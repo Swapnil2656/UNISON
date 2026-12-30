@@ -3,6 +3,7 @@ import {
   ArrowDown,
   ArrowUp,
   Bluetooth,
+  BookmarkPlus,
   Disc3,
   ListMusic,
   Music,
@@ -16,6 +17,7 @@ import {
 } from "lucide-react";
 import { formatTime, musicSourceLabel, useAppStore } from "../store/useAppStore";
 import { AddTrackModal } from "./AddTrackModal";
+import { SavePlaylistModal } from "./SavePlaylistModal";
 
 export const QueueView: React.FC = () => {
   const {
@@ -41,6 +43,7 @@ export const QueueView: React.FC = () => {
   }, [refreshMusicApps]);
 
   const [showAddModal, setShowAddModal] = useState(false);
+  const [showSavePlaylist, setShowSavePlaylist] = useState(false);
   const mode = status?.mode ?? "idle";
   const inSession = mode === "host" || mode === "client";
   const currentOutput = status?.host?.output_device ?? status?.client?.output_device;
@@ -219,7 +222,16 @@ export const QueueView: React.FC = () => {
               </div>
             );
           })}
-            <div className="pt-2 flex justify-end">
+            <div className="pt-2 flex flex-wrap items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setShowSavePlaylist(true)}
+                className="lg-btn h-9 px-4 text-[12px] font-medium flex items-center gap-1.5"
+                title="Save this queue as a playlist or share it in Community"
+              >
+                <BookmarkPlus className="w-4 h-4 text-[#22e58b]" />
+                Save Playlist
+              </button>
               <button
                 type="button"
                 onClick={() => setShowAddModal(true)}
@@ -354,6 +366,7 @@ export const QueueView: React.FC = () => {
       </div>
 
       {showAddModal && <AddTrackModal onClose={() => setShowAddModal(false)} />}
+      {showSavePlaylist && <SavePlaylistModal onClose={() => setShowSavePlaylist(false)} />}
     </div>
   );
 };

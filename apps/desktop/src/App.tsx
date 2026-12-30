@@ -9,6 +9,7 @@ import { HostCommandCenter } from "./components/HostCommandCenter";
 import { ClientReceiverStation } from "./components/ClientReceiverStation";
 import { SoundStudioView } from "./components/SoundStudioView";
 import { QueueView } from "./components/QueueView";
+import { CommunityView } from "./components/CommunityView";
 import { TelemetryView } from "./components/TelemetryView";
 import { OnboardingModal } from "./components/OnboardingModal";
 import { PlayerBar } from "./components/PlayerBar";
@@ -135,6 +136,9 @@ export const App: React.FC = () => {
           state.setView("queue");
         } else if (e.key === "4") {
           e.preventDefault();
+          state.setView("community");
+        } else if (e.key === "5") {
+          e.preventDefault();
           state.setView("telemetry");
         }
       }
@@ -151,6 +155,7 @@ export const App: React.FC = () => {
     if (view === "dj") return <SoundStudioView initialTab="dj" />;
     if (view === "matrix") return <SoundStudioView initialTab="speakers" />;
     if (view === "queue") return <QueueView />;
+    if (view === "community") return <CommunityView />;
     if (view === "telemetry") return <TelemetryView />;
     if (mode === "host") return <HostCommandCenter />;
     if (mode === "client") return <ClientReceiverStation />;

@@ -22,4 +22,16 @@ Then enter `ws://127.0.0.1:8080` in **Audio & network options → Custom WSS rel
   }
   ```
 
-> **Note:** SyncSpeaker does not hardcode a third-party public WSS relay. Deploy your own endpoint above (or use your own VPS/cloud free tier) and paste its `wss://` URL into the app.
+## Community Playlists Database (Neon Free Postgres)
+
+Saved playlists stay local on each listener's device (no account required). To make the **Community** tab permanently persistent across Render spin-downs and redeploys:
+
+1. Create a free project at [neon.tech](https://neon.tech) (**512 MB free forever**, ~100,000+ playlists).
+2. Copy your Postgres connection string (`postgresql://...`).
+3. On your relay host (e.g., Render → Environment), add:
+   - `DATABASE_URL` = your Neon connection string
+4. Redeploy — the relay automatically creates the `community_playlists` table on startup and reports `"storage": "postgres"` in `GET /api/playlists`.
+
+When `DATABASE_URL` is not set (local dev), the relay falls back to `community_playlists.json`.
+
+> **Note:** Unison does not hardcode any database credentials in the desktop app. Only the relay server holds `DATABASE_URL`.

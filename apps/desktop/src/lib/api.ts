@@ -427,6 +427,86 @@ export const youtubeSaveKey = (apiKey: string) =>
 export const youtubeClearKey = () => invoke<YoutubeAuthStatus>("youtube_clear_key");
 export const youtubeSearchTracks = (query: string) =>
   invoke<MusicTrackInfo[]>("youtube_search_tracks", { query });
+
+// ── Saved Playlists & Community Discovery ────────────────────────────────
+
+export interface PlaylistTrack {
+  title: string;
+  artist?: string | null;
+  source: string;
+  uri: string;
+  duration_ms: number;
+}
+
+export interface SavedPlaylist {
+  id: string;
+  name: string;
+  description: string;
+  author: string;
+  tags: string[];
+  created_at_unix: number;
+  tracks: PlaylistTrack[];
+  published_id?: string | null;
+}
+
+export interface CommunityPlaylist {
+  id: string;
+  name: string;
+  description: string;
+  author: string;
+  tags: string[];
+  likes: number;
+  created_at_unix: number;
+  tracks: PlaylistTrack[];
+}
+
+export interface CommunityFeedResponse {
+  playlists: CommunityPlaylist[];
+  online: boolean;
+  endpoint: string;
+  note?: string | null;
+}
+
+export const listSavedPlaylists = () => invoke<SavedPlaylist[]>("list_saved_playlists");
+export const saveQueueAsPlaylist = (payload: {
+  name: string;
+  description?: string;
+  author?: string;
+  tags?: string[];
+}) => invoke<SavedPlaylist>("save_queue_as_playlist", payload);
+export const saveCommunityPlaylistLocally = (playlist: CommunityPlaylist) =>
+  invoke<SavedPlaylist>("save_community_playlist_locally", { playlist });
+export const deleteSavedPlaylist = (id: string) =>
+  invoke<void>("delete_saved_playlist", { id });
+export const loadTracksToQueue = (tracks: PlaylistTrack[], replace: boolean, autoPlay: boolean) =>
+  invoke<QueueSnapshot>("load_tracks_to_queue", { tracks, replace, autoPlay });
+export const loadSavedPlaylistToQueue = (id: string, replace: boolean, autoPlay: boolean) =>
+  invoke<QueueSnapshot>("load_saved_playlist_to_queue", { id, replace, autoPlay });
+
+export const communityListPlaylists = (params: {
+  relayUrl?: string | null;
+  query?: string;
+  tag?: string;
+  sort?: "new" | "top";
+}) =>
+  invoke<CommunityFeedResponse>("community_list_playlists", {
+    relayUrl: params.relayUrl || null,
+    query: params.query ?? "",
+    tag: params.tag ?? "",
+    sort: params.sort ?? "new",
+  });
+export const communityPublishPlaylist = (playlistId: string, relayUrl?: string | null) =>
+  invoke<SavedPlaylist>("community_publish_playlist", {
+    playlistId,
+    relayUrl: relayUrl || null,
+  });
+export const communityLikePlaylist = (id: string, relayUrl?: string | null) =>
+  invoke<number>("community_like_playlist", { id, relayUrl: relayUrl || null });
+export const communityUnpublishPlaylist = (playlistId: string, relayUrl?: string | null) =>
+  invoke<SavedPlaylist>("community_unpublish_playlist", {
+    playlistId,
+    relayUrl: relayUrl || null,
+  });
 export const getSystemVolume = () => invoke<[number, boolean] | null>("get_system_volume");
 export const setSystemVolume = (volume: number) =>
   invoke<void>("set_system_volume", { volume: Math.max(0, Math.min(100, Math.round(volume))) });

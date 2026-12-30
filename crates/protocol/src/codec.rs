@@ -311,7 +311,7 @@ fn decode_payload(msg_type: MessageType, payload: &[u8]) -> Result<Message, Prot
             let sequence = cursor.read_u32::<LittleEndian>()?;
             let timestamp = cursor.read_u64::<LittleEndian>()?;
             let sample_bytes = cursor.read_u32::<LittleEndian>()? as usize;
-            if !sample_bytes.is_multiple_of(4) {
+            if sample_bytes % 4 != 0 {
                 return Err(ProtocolError::InvalidPayload(
                     "sample_bytes must be a multiple of 4".into(),
                 ));

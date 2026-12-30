@@ -7,6 +7,7 @@ mod calibration;
 mod commands;
 mod controls;
 mod music_apps;
+mod playlists;
 mod queue;
 mod spotify;
 mod tray;
@@ -103,6 +104,16 @@ pub fn run() {
             queue::queue_remove,
             queue::queue_move,
             queue::queue_action,
+            playlists::list_saved_playlists,
+            playlists::save_queue_as_playlist,
+            playlists::save_community_playlist_locally,
+            playlists::delete_saved_playlist,
+            playlists::load_tracks_to_queue,
+            playlists::load_saved_playlist_to_queue,
+            playlists::community_list_playlists,
+            playlists::community_publish_playlist,
+            playlists::community_like_playlist,
+            playlists::community_unpublish_playlist,
             music_apps::get_music_apps_state,
             music_apps::control_music_app,
             music_apps::seek_music_app,

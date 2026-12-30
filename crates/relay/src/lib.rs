@@ -15,6 +15,8 @@
 //! When session encryption is enabled, the relay only sees opaque
 //! `EncryptedFrame` ciphertext.
 
+pub mod community;
+
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
@@ -117,13 +119,15 @@ impl RelayServer {
         info!("Unison WS relay listening on {}", addr);
 
         let rooms: Rooms = Arc::new(Mutex::new(HashMap::new()));
+        let community = community::CommunityStore::default();
         let task = tokio::spawn(async move {
             loop {
                 match listener.accept().await {
                     Ok((stream, peer)) => {
                         let rooms = rooms.clone();
+                        let community = community.clone();
                         tokio::spawn(async move {
-                            if let Err(e) = handle_ws_conn(stream, rooms).await {
+                            if let Err(e) = handle_ws_conn(stream, rooms, community).await {
                                 warn!("Relay connection from {peer} ended: {e:#}");
                             }
                         });
@@ -183,10 +187,14 @@ fn is_plain_http_health_check(raw: &[u8]) -> Option<bool> {
     Some(is_head)
 }
 
-async fn handle_ws_conn(mut stream: TcpStream, rooms: Rooms) -> Result<()> {
+async fn handle_ws_conn(
+    mut stream: TcpStream,
+    rooms: Rooms,
+    community: community::CommunityStore,
+) -> Result<()> {
     let _ = stream.set_nodelay(true);
 
-    // Peek before WebSocket upgrade so plain HTTP health probes succeed.
+    // Peek before WebSocket upgrade so plain HTTP health probes and community API work.
     let mut peek_buf = [0u8; 2048];
     if let Ok(Ok(n)) = tokio::time::timeout(
         std::time::Duration::from_secs(5),
@@ -194,6 +202,10 @@ async fn handle_ws_conn(mut stream: TcpStream, rooms: Rooms) -> Result<()> {
     )
     .await
     {
+        if community::is_api_request(&peek_buf[..n]) {
+            community::handle_http_api(&mut stream, &community).await;
+            return Ok(());
+        }
         if let Some(is_head) = is_plain_http_health_check(&peek_buf[..n]) {
             // Drain the HTTP request before closing so TCP sends FIN, not RST.
             let mut drain = vec![0u8; n];

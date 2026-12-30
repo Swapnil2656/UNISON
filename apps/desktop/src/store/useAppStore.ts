@@ -18,7 +18,7 @@ import type {
   Transport,
 } from "../lib/api";
 
-export type View = "engine" | "dj" | "matrix" | "queue" | "telemetry";
+export type View = "engine" | "dj" | "matrix" | "queue" | "community" | "telemetry";
 export type HostTab = "sound" | "file";
 
 export interface Notice {
