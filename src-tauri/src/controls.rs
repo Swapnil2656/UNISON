@@ -1120,38 +1120,68 @@ pub fn start_events(app: AppHandle) {
     tauri::async_runtime::spawn(async move {
         let mut last_broadcast_np: Option<proto::NowPlayingInfo> = None;
         let mut last_broadcast_at = std::time::Instant::now();
+        let mut last_host_signal_at: Option<std::time::Instant> = None;
+        let host_label = crate::commands::device_name();
         loop {
-            let host_np_to_send: Option<(Option<proto::NowPlayingInfo>, bool)> = {
+            let (host_np_to_send, ui_np): (Option<(Option<proto::NowPlayingInfo>, bool)>, Option<proto::NowPlayingInfo>) = {
                 let mut guard = lock_session();
-                if let Session::Host(host) = &mut *guard {
-                    crate::queue::tick_auto_advance(host);
-                    let np = if let Some(file) = &host.file {
-                        let t = file.transport();
-                        Some(proto::NowPlayingInfo {
-                            title: t.file_name,
-                            artist: None,
-                            source: "file".into(),
-                            playing: t.playing,
-                            position_ms: t.position_ms,
-                            duration_ms: t.duration_ms,
-                            artwork_url: None,
-                        })
-                    } else {
-                        crate::music_apps::current_streaming_now_playing()
-                    };
-                    let changed = np.as_ref().map(|x| (&x.title, &x.artist, x.playing, &x.artwork_url))
-                        != last_broadcast_np.as_ref().map(|x| (&x.title, &x.artist, x.playing, &x.artwork_url));
-                    let due = last_broadcast_at.elapsed() >= Duration::from_secs(2);
-                    if (changed || due) && np.is_some() {
-                        if let Some(ref info) = np {
-                            let _ = host.server.broadcast_message(&Message::NowPlaying(info.clone()));
+                match &mut *guard {
+                    Session::Host(host) => {
+                        crate::queue::tick_auto_advance(host);
+                        let rms = host.pipeline.stats().rms;
+                        if rms > 0.004 {
+                            last_host_signal_at = Some(std::time::Instant::now());
                         }
-                        Some((np, true))
-                    } else {
-                        None
+                        let has_signal = last_host_signal_at
+                            .is_some_and(|t| t.elapsed() < Duration::from_secs(2));
+                        let np = if let Some(file) = &host.file {
+                            let t = file.transport();
+                            Some(proto::NowPlayingInfo {
+                                title: t.file_name,
+                                artist: None,
+                                source: "file".into(),
+                                playing: t.playing,
+                                position_ms: t.position_ms,
+                                duration_ms: t.duration_ms,
+                                artwork_url: None,
+                            })
+                        } else {
+                            crate::music_apps::current_streaming_now_playing_with_signal(
+                                has_signal,
+                                &host_label,
+                            )
+                        };
+                        let changed = np.as_ref().map(|x| (&x.title, &x.artist, &x.source, x.playing, &x.artwork_url))
+                            != last_broadcast_np.as_ref().map(|x| (&x.title, &x.artist, &x.source, x.playing, &x.artwork_url));
+                        let due = last_broadcast_at.elapsed() >= Duration::from_secs(2);
+                        let send_info = if changed || due {
+                            if let Some(ref info) = np {
+                                let _ = host.server.broadcast_message(&Message::NowPlaying(info.clone()));
+                                Some((np.clone(), true))
+                            } else if let Some(mut stopped) = last_broadcast_np.clone() {
+                                if stopped.playing {
+                                    stopped.playing = false;
+                                    let _ = host.server.broadcast_message(&Message::NowPlaying(stopped.clone()));
+                                    Some((Some(stopped), true))
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        };
+                        (send_info, np)
                     }
-                } else {
-                    Some((None, false))
+                    Session::Client(c) => {
+                        last_host_signal_at = None;
+                        (Some((None, false)), c.pipeline.now_playing())
+                    }
+                    _ => {
+                        last_host_signal_at = None;
+                        (Some((None, false)), None)
+                    }
                 }
             };
             if let Some((np, is_host)) = host_np_to_send {
@@ -1175,13 +1205,7 @@ pub fn start_events(app: AppHandle) {
             if let Some(telemetry) = client_telemetry(&status) {
                 let _ = app.emit("client_telemetry", telemetry);
             }
-            let client_np: Option<proto::NowPlayingInfo> = {
-                match &*lock_session() {
-                    Session::Client(c) => c.pipeline.now_playing(),
-                    _ => None,
-                }
-            };
-            let _ = app.emit("now_playing", client_np);
+            let _ = app.emit("now_playing", ui_np);
             let _ = app.emit("queue", crate::queue::get_queue());
             let _ = app.emit("status", status);
             tokio::time::sleep(EVENT_INTERVAL).await;

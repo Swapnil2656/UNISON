@@ -8,6 +8,7 @@
 //!   sound capture (or per-app capture on macOS 14.2+).
 
 use serde::{Deserialize, Serialize};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 use syncspeaker_protocol::NowPlayingInfo;
 use tauri::{AppHandle, Emitter};
@@ -15,6 +16,9 @@ use tauri::{AppHandle, Emitter};
 static APP_HANDLE: OnceLock<AppHandle> = OnceLock::new();
 static LATEST_APP_NOW_PLAYING: OnceLock<Mutex<Option<NowPlayingInfo>>> = OnceLock::new();
 static LATEST_YT_NOW_PLAYING: OnceLock<Mutex<Option<NowPlayingInfo>>> = OnceLock::new();
+static LATEST_EXT_NOW_PLAYING: OnceLock<Mutex<Option<NowPlayingInfo>>> = OnceLock::new();
+static EXT_LAST_PROBE: OnceLock<Mutex<Option<std::time::Instant>>> = OnceLock::new();
+static EXT_PROBE_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
 
 fn app_np_slot() -> &'static Mutex<Option<NowPlayingInfo>> {
     LATEST_APP_NOW_PLAYING.get_or_init(|| Mutex::new(None))
@@ -22,6 +26,14 @@ fn app_np_slot() -> &'static Mutex<Option<NowPlayingInfo>> {
 
 fn yt_np_slot() -> &'static Mutex<Option<NowPlayingInfo>> {
     LATEST_YT_NOW_PLAYING.get_or_init(|| Mutex::new(None))
+}
+
+fn ext_np_slot() -> &'static Mutex<Option<NowPlayingInfo>> {
+    LATEST_EXT_NOW_PLAYING.get_or_init(|| Mutex::new(None))
+}
+
+fn ext_last_probe_slot() -> &'static Mutex<Option<std::time::Instant>> {
+    EXT_LAST_PROBE.get_or_init(|| Mutex::new(None))
 }
 
 /// Called by the embedded YouTube player so listeners receive title, thumbnail,
@@ -32,13 +44,78 @@ pub fn report_yt_now_playing(info: Option<NowPlayingInfo>) {
         info.filter(|n| !n.title.trim().is_empty());
 }
 
-/// Latest host-side streaming track metadata (YouTube embed > playing app > paused app).
-pub(crate) fn current_streaming_now_playing() -> Option<NowPlayingInfo> {
+fn spawn_external_probe_if_due() {
+    #[cfg(target_os = "macos")]
+    {
+        let now = std::time::Instant::now();
+        {
+            let mut last = ext_last_probe_slot().lock().unwrap_or_else(|e| e.into_inner());
+            if last.is_some_and(|t| now.duration_since(t) < std::time::Duration::from_millis(2500)) {
+                return;
+            }
+            if EXT_PROBE_IN_FLIGHT
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
+                .is_err()
+            {
+                return;
+            }
+            *last = Some(now);
+        }
+        tokio::task::spawn_blocking(|| {
+            struct Guard;
+            impl Drop for Guard {
+                fn drop(&mut self) {
+                    EXT_PROBE_IN_FLIGHT.store(false, Ordering::Release);
+                }
+            }
+            let _g = Guard;
+            let detected = macos::query_external_media();
+            *ext_np_slot().lock().unwrap_or_else(|e| e.into_inner()) = detected;
+        });
+    }
+}
+
+/// Latest host-side streaming track metadata.
+///
+/// Priority when audio is flowing:
+/// 1. Embedded YouTube player (playing)
+/// 2. Spotify / Apple Music (playing)
+/// 3. External players/browsers (VLC, QuickTime, YouTube/SoundCloud/etc. tabs)
+/// 4. Universal `"Live System Audio"` fallback (Zen, Firefox, Discord, games, etc.)
+///
+/// When silent, falls back to the last paused Spotify/Apple Music/YT track so
+/// paused transport controls remain available.
+pub(crate) fn current_streaming_now_playing_with_signal(
+    has_signal: bool,
+    host_name: &str,
+) -> Option<NowPlayingInfo> {
     if let Some(yt) = yt_np_slot().lock().unwrap_or_else(|e| e.into_inner()).clone() {
         if yt.playing {
             return Some(yt);
         }
     }
+    if let Some(app) = app_np_slot().lock().unwrap_or_else(|e| e.into_inner()).clone() {
+        if app.playing {
+            return Some(app);
+        }
+    }
+    if has_signal {
+        spawn_external_probe_if_due();
+        if let Some(ext) = ext_np_slot().lock().unwrap_or_else(|e| e.into_inner()).clone() {
+            return Some(ext);
+        }
+        return Some(NowPlayingInfo {
+            title: "Live System Audio".into(),
+            artist: (!host_name.trim().is_empty()).then(|| host_name.trim().to_string()),
+            source: "system_audio".into(),
+            playing: true,
+            position_ms: 0,
+            duration_ms: 0,
+            artwork_url: None,
+        });
+    }
+    // Silent: clear cached external media and fall back to paused app/YT metadata.
+    *ext_np_slot().lock().unwrap_or_else(|e| e.into_inner()) = None;
     if let Some(app) = app_np_slot().lock().unwrap_or_else(|e| e.into_inner()).clone() {
         return Some(app);
     }
@@ -88,12 +165,32 @@ pub(crate) fn emit_yt_control(action: &str, position_ms: Option<u64>) {
 }
 
 /// Which local app is currently playing on the host (for guest remote control).
-/// Returns `"youtube_embed"`, `"Spotify"`, or `"Music"`.
+/// Returns `"youtube_embed"`, `"Spotify"`, `"Music"`, `"VLC"`, or `"QuickTime Player"`.
 pub(crate) fn active_remote_target() -> Option<String> {
     if let Some(yt) = yt_np_slot().lock().unwrap_or_else(|e| e.into_inner()).clone() {
         if yt.playing {
             return Some("youtube_embed".into());
         }
+    }
+    if let Some(app) = app_np_slot().lock().unwrap_or_else(|e| e.into_inner()).clone() {
+        if app.playing {
+            if app.source == "spotify" {
+                return Some("Spotify".into());
+            }
+            if app.source == "apple_music" {
+                return Some("Music".into());
+            }
+        }
+    }
+    if let Some(ext) = ext_np_slot().lock().unwrap_or_else(|e| e.into_inner()).clone() {
+        if ext.source == "vlc" {
+            return Some("VLC".into());
+        }
+        if ext.source == "quicktime" {
+            return Some("QuickTime Player".into());
+        }
+        // Avoid accidentally resuming a paused Spotify/Music when browser/external audio is live.
+        return None;
     }
     if let Some(app) = app_np_slot().lock().unwrap_or_else(|e| e.into_inner()).clone() {
         if app.source == "spotify" {
@@ -1353,6 +1450,297 @@ end tell"#
         }
     }
 
+    fn strip_leading_notif_count(s: &str) -> &str {
+        let t = s.trim();
+        if let Some(rest) = t.strip_prefix('(') {
+            if let Some((digits, after)) = rest.split_once(')') {
+                if !digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit()) {
+                    return after.trim();
+                }
+            }
+        }
+        t
+    }
+
+    pub(super) fn parse_browser_media(
+        browser_source: &str,
+        url: &str,
+        raw_title: &str,
+    ) -> Option<super::NowPlayingInfo> {
+        let u = url.trim();
+        let t = strip_leading_notif_count(raw_title);
+        if u.is_empty() || t.is_empty() {
+            return None;
+        }
+        let lower = u.to_ascii_lowercase();
+        let (source, cleaned, artwork_url) = if lower.contains("music.youtube.com/watch") {
+            let clean = t
+                .strip_suffix(" - YouTube Music")
+                .or_else(|| t.strip_suffix(" | YouTube Music"))
+                .unwrap_or(t)
+                .trim();
+            let art = super::extract_youtube_video_id(u)
+                .map(|id| format!("https://i.ytimg.com/vi/{id}/hqdefault.jpg"));
+            ("youtube_music", clean, art)
+        } else if lower.contains("youtube.com/watch")
+            || lower.contains("youtube.com/shorts/")
+            || lower.contains("youtube.com/live/")
+        {
+            let clean = t
+                .strip_suffix(" - YouTube")
+                .or_else(|| t.strip_suffix(" | YouTube"))
+                .unwrap_or(t)
+                .trim();
+            let art = super::extract_youtube_video_id(u)
+                .map(|id| format!("https://i.ytimg.com/vi/{id}/hqdefault.jpg"));
+            ("youtube", clean, art)
+        } else if lower.contains("soundcloud.com/") {
+            let clean = t
+                .strip_suffix(" | SoundCloud")
+                .or_else(|| t.strip_suffix(" - SoundCloud"))
+                .unwrap_or(t)
+                .trim();
+            ("soundcloud", clean, None)
+        } else if lower.contains("open.spotify.com/") {
+            let clean = t
+                .strip_suffix(" | Spotify")
+                .or_else(|| t.strip_suffix(" - Spotify"))
+                .unwrap_or(t)
+                .trim();
+            ("spotify", clean, None)
+        } else if lower.contains("music.apple.com/") {
+            let clean = t
+                .strip_suffix(" - Apple Music")
+                .or_else(|| t.strip_suffix(" on Apple Music"))
+                .unwrap_or(t)
+                .trim();
+            ("apple_music", clean, None)
+        } else {
+            return None;
+        };
+
+        if cleaned.is_empty()
+            || cleaned.eq_ignore_ascii_case("YouTube")
+            || cleaned.eq_ignore_ascii_case("YouTube Music")
+            || cleaned.eq_ignore_ascii_case("Spotify")
+            || cleaned.eq_ignore_ascii_case("Apple Music")
+        {
+            return None;
+        }
+
+        // Split "Artist - Title" or "Title - song and lyrics by Artist" if present.
+        let (title, artist) = if let Some((left, right)) = cleaned.split_once(" - song and lyrics by ") {
+            (left.trim().to_string(), Some(right.trim().to_string()))
+        } else if let Some((left, right)) = cleaned.split_once(" - ") {
+            let l = left.trim();
+            let r = right.trim();
+            if !l.is_empty() && !r.is_empty() && l.len() <= 80 && r.len() <= 80 {
+                (r.to_string(), Some(l.to_string()))
+            } else {
+                (cleaned.to_string(), Some(browser_source.to_string()))
+            }
+        } else {
+            (cleaned.to_string(), None)
+        };
+
+        Some(super::NowPlayingInfo {
+            title,
+            artist,
+            source: source.into(),
+            playing: true,
+            position_ms: 0,
+            duration_ms: 0,
+            artwork_url,
+        })
+    }
+
+    fn running_process_names() -> Vec<String> {
+        let script = r#"tell application "System Events" to get name of every process"#;
+        let Some(raw) = run_osascript(script) else {
+            return Vec::new();
+        };
+        raw.split(',').map(|s| s.trim().to_string()).collect()
+    }
+
+    fn query_vlc() -> Option<super::NowPlayingInfo> {
+        let script = r#"tell application "VLC"
+if not playing then return ""
+set tName to ""
+set tDur to 0
+set tPos to 0
+try
+    set tName to name of current item
+    set tDur to duration of current item
+    set tPos to current time
+end try
+return tName & (ASCII character 31) & (tDur as string) & (ASCII character 31) & (tPos as string)
+end tell"#;
+        let raw = run_osascript(script)?;
+        if raw.is_empty() {
+            return None;
+        }
+        let parts: Vec<&str> = raw.split('\u{1f}').collect();
+        let title = parts.first()?.trim();
+        if title.is_empty() {
+            return None;
+        }
+        let dur_ms = parts
+            .get(1)
+            .and_then(|s| s.trim().replace(',', ".").parse::<f64>().ok())
+            .map(|d| if d > 10_000.0 { d as u64 } else { (d * 1000.0) as u64 })
+            .unwrap_or(0);
+        let pos_ms = parts
+            .get(2)
+            .and_then(|s| s.trim().replace(',', ".").parse::<f64>().ok())
+            .map(|p| (p * 1000.0).max(0.0) as u64)
+            .unwrap_or(0);
+        Some(super::NowPlayingInfo {
+            title: title.to_string(),
+            artist: None,
+            source: "vlc".into(),
+            playing: true,
+            position_ms: pos_ms,
+            duration_ms: dur_ms,
+            artwork_url: None,
+        })
+    }
+
+    fn query_quicktime() -> Option<super::NowPlayingInfo> {
+        let script = r#"tell application "QuickTime Player"
+if (count of documents) is 0 then return ""
+if not (playing of document 1) then return ""
+set tName to name of document 1
+set tDur to 0
+set tPos to 0
+try
+    set tDur to duration of document 1
+    set tPos to current time of document 1
+end try
+return tName & (ASCII character 31) & (tDur as string) & (ASCII character 31) & (tPos as string)
+end tell"#;
+        let raw = run_osascript(script)?;
+        if raw.is_empty() {
+            return None;
+        }
+        let parts: Vec<&str> = raw.split('\u{1f}').collect();
+        let title = parts.first()?.trim();
+        if title.is_empty() {
+            return None;
+        }
+        let dur_ms = parts
+            .get(1)
+            .and_then(|s| s.trim().replace(',', ".").parse::<f64>().ok())
+            .map(|d| (d * 1000.0).max(0.0) as u64)
+            .unwrap_or(0);
+        let pos_ms = parts
+            .get(2)
+            .and_then(|s| s.trim().replace(',', ".").parse::<f64>().ok())
+            .map(|p| (p * 1000.0).max(0.0) as u64)
+            .unwrap_or(0);
+        Some(super::NowPlayingInfo {
+            title: title.to_string(),
+            artist: None,
+            source: "quicktime".into(),
+            playing: true,
+            position_ms: pos_ms,
+            duration_ms: dur_ms,
+            artwork_url: None,
+        })
+    }
+
+    fn query_chromium_browser(app_name: &str, label: &str) -> Option<super::NowPlayingInfo> {
+        // Check active tab first, then scan open tabs for a known media site.
+        let script = format!(
+            r#"tell application "{app_name}"
+if (count of windows) is 0 then return ""
+try
+    set aUrl to URL of active tab of front window
+    set aTitle to title of active tab of front window
+    if aUrl contains "youtube.com/watch" or aUrl contains "music.youtube.com/watch" or aUrl contains "youtube.com/shorts/" or aUrl contains "youtube.com/live/" or aUrl contains "soundcloud.com/" or aUrl contains "open.spotify.com/" or aUrl contains "music.apple.com/" then
+        return aUrl & (ASCII character 31) & aTitle
+    end if
+end try
+repeat with w in windows
+    repeat with tb in tabs of w
+        try
+            set u to URL of tb
+            if u contains "youtube.com/watch" or u contains "music.youtube.com/watch" or u contains "youtube.com/shorts/" or u contains "youtube.com/live/" or u contains "soundcloud.com/" or u contains "open.spotify.com/" or u contains "music.apple.com/" then
+                return u & (ASCII character 31) & (title of tb)
+            end if
+        end try
+    end repeat
+end repeat
+return ""
+end tell"#
+        );
+        let raw = run_osascript(&script)?;
+        let (url, title) = raw.split_once('\u{1f}')?;
+        parse_browser_media(label, url, title)
+    }
+
+    fn query_safari() -> Option<super::NowPlayingInfo> {
+        let script = r#"tell application "Safari"
+if (count of windows) is 0 then return ""
+try
+    set aUrl to URL of current tab of front window
+    set aTitle to name of current tab of front window
+    if aUrl contains "youtube.com/watch" or aUrl contains "music.youtube.com/watch" or aUrl contains "youtube.com/shorts/" or aUrl contains "youtube.com/live/" or aUrl contains "soundcloud.com/" or aUrl contains "open.spotify.com/" or aUrl contains "music.apple.com/" then
+        return aUrl & (ASCII character 31) & aTitle
+    end if
+end try
+repeat with w in windows
+    repeat with tb in tabs of w
+        try
+            set u to URL of tb
+            if u contains "youtube.com/watch" or u contains "music.youtube.com/watch" or u contains "youtube.com/shorts/" or u contains "youtube.com/live/" or u contains "soundcloud.com/" or u contains "open.spotify.com/" or u contains "music.apple.com/" then
+                return u & (ASCII character 31) & (name of tb)
+            end if
+        end try
+    end repeat
+end repeat
+return ""
+end tell"#;
+        let raw = run_osascript(script)?;
+        let (url, title) = raw.split_once('\u{1f}')?;
+        parse_browser_media("Safari", url, title)
+    }
+
+    /// Best-effort detection of non-Spotify / non-Apple-Music media when system
+    /// audio is actively flowing on the host. Only queries apps already running.
+    pub fn query_external_media() -> Option<super::NowPlayingInfo> {
+        let procs = running_process_names();
+        let has = |n: &str| procs.iter().any(|p| p.eq_ignore_ascii_case(n));
+
+        if has("VLC") {
+            if let Some(np) = query_vlc() {
+                return Some(np);
+            }
+        }
+        if has("QuickTime Player") {
+            if let Some(np) = query_quicktime() {
+                return Some(np);
+            }
+        }
+        for (app_name, label) in [
+            ("Google Chrome", "Chrome"),
+            ("Brave Browser", "Brave"),
+            ("Microsoft Edge", "Edge"),
+            ("Arc", "Arc"),
+        ] {
+            if has(app_name) {
+                if let Some(np) = query_chromium_browser(app_name, label) {
+                    return Some(np);
+                }
+            }
+        }
+        if has("Safari") {
+            if let Some(np) = query_safari() {
+                return Some(np);
+            }
+        }
+        None
+    }
+
     pub fn query_all() -> Vec<MusicAppState> {
         let (spotify_running, music_running) = running_apps();
         let apps = vec![
@@ -1454,6 +1842,35 @@ end tell"#
     }
 
     pub fn control(app_name: &str, action: &str) -> Result<(), String> {
+        if app_name == "VLC" {
+            let cmd = match action {
+                "play_pause" => "play",
+                "next" => "next",
+                "prev" => "previous",
+                other => return Err(format!("Unsupported action: {other}")),
+            };
+            let script = format!(r#"tell application "VLC" to {cmd}"#);
+            return run_osascript(&script)
+                .map(|_| ())
+                .ok_or_else(|| format!("Could not send '{action}' to VLC. Check Automation permission."));
+        }
+        if app_name == "QuickTime Player" {
+            let script = match action {
+                "play_pause" => r#"tell application "QuickTime Player"
+if (count of documents) > 0 then
+    if playing of document 1 then
+        pause document 1
+    else
+        play document 1
+    end if
+end if
+end tell"#,
+                other => return Err(format!("Unsupported action for QuickTime Player: {other}")),
+            };
+            return run_osascript(script)
+                .map(|_| ())
+                .ok_or_else(|| format!("Could not send '{action}' to QuickTime Player. Check Automation permission."));
+        }
         let app = match app_name {
             "Spotify" => "Spotify",
             "Music" | "Apple Music" => "Music",
@@ -1472,12 +1889,26 @@ end tell"#
     }
 
     pub fn seek(app_name: &str, position_ms: u64) -> Result<(), String> {
+        let secs = (position_ms as f64 / 1000.0).max(0.0);
+        if app_name == "VLC" {
+            let script = format!(r#"tell application "VLC" to set current time to {secs:.3}"#);
+            return run_osascript(&script)
+                .map(|_| ())
+                .ok_or_else(|| "Could not seek VLC.".into());
+        }
+        if app_name == "QuickTime Player" {
+            let script = format!(
+                r#"tell application "QuickTime Player" to if (count of documents) > 0 then set current time of document 1 to {secs:.3}"#
+            );
+            return run_osascript(&script)
+                .map(|_| ())
+                .ok_or_else(|| "Could not seek QuickTime Player.".into());
+        }
         let app = match app_name {
             "Spotify" => "Spotify",
             "Music" | "Apple Music" => "Music",
             other => return Err(format!("Unsupported music app: {other}")),
         };
-        let secs = (position_ms as f64 / 1000.0).max(0.0);
         let script = format!(r#"tell application "{app}" to set player position to {secs:.3}"#);
         run_osascript(&script)
             .map(|_| ())
@@ -1534,5 +1965,43 @@ mod tests {
         );
         assert_eq!(extract_youtube_video_id("https://open.spotify.com/track/123"), None);
         assert_eq!(extract_youtube_video_id("https://music.youtube.com/watch?v=short"), None);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn parses_browser_media_tabs_and_thumbnails() {
+        let yt = super::macos::parse_browser_media(
+            "Chrome",
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+            "(2) Rick Astley - Never Gonna Give You Up - YouTube",
+        )
+        .unwrap();
+        assert_eq!(yt.source, "youtube");
+        assert_eq!(yt.title, "Never Gonna Give You Up");
+        assert_eq!(yt.artist.as_deref(), Some("Rick Astley"));
+        assert_eq!(
+            yt.artwork_url.as_deref(),
+            Some("https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg")
+        );
+
+        let ytm = super::macos::parse_browser_media(
+            "Brave",
+            "https://music.youtube.com/watch?v=fJ9rUzIMcZQ&list=RD1",
+            "Bohemian Rhapsody - YouTube Music",
+        )
+        .unwrap();
+        assert_eq!(ytm.source, "youtube_music");
+        assert_eq!(ytm.title, "Bohemian Rhapsody");
+        assert_eq!(
+            ytm.artwork_url.as_deref(),
+            Some("https://i.ytimg.com/vi/fJ9rUzIMcZQ/hqdefault.jpg")
+        );
+
+        assert!(super::macos::parse_browser_media(
+            "Safari",
+            "https://example.com/docs",
+            "Some Website"
+        )
+        .is_none());
     }
 }

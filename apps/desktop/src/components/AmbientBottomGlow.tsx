@@ -17,12 +17,22 @@ export const AmbientBottomGlow: React.FC = () => {
 
   const host = status?.host;
   const client = status?.client;
+  const isClient = Boolean(client);
   const usingTransport = Boolean(host?.transport);
-  const usingRemoteNp = !usingTransport && Boolean(client) && Boolean(hostNowPlaying?.title);
-  const usingYt = !usingTransport && !usingRemoteNp && ytPlayer.active;
+  const usingRemoteNp = !usingTransport && isClient;
   const currentQueue = queue.items.find((i) => i.id === queue.current_id) ?? null;
   const activeApp = pickActiveMusicApp(musicApps, currentQueue?.source);
-  const artworkUrl = usingRemoteNp
+  const usingHostFallbackNp =
+    !usingTransport &&
+    !isClient &&
+    Boolean(host) &&
+    !ytPlayer.active &&
+    !activeApp?.playing &&
+    Boolean(hostNowPlaying?.title) &&
+    Boolean(hostNowPlaying?.playing);
+  const usingNp = usingRemoteNp || usingHostFallbackNp;
+  const usingYt = !usingTransport && !usingNp && ytPlayer.active;
+  const artworkUrl = usingNp
     ? hostNowPlaying?.artwork_url ?? null
     : usingYt
       ? ytPlayer.videoId
@@ -50,16 +60,18 @@ export const AmbientBottomGlow: React.FC = () => {
       ? host?.transport?.playing
       : usingRemoteNp
         ? hostNowPlaying?.playing
-        : usingYt
-          ? ytPlayer.playing
-          : activeApp?.playing || (liveRms !== null && liveRms > 0.025),
+        : usingHostFallbackNp
+          ? hostNowPlaying?.playing
+          : usingYt
+            ? ytPlayer.playing
+            : activeApp?.playing || (liveRms !== null && liveRms > 0.025),
   );
 
   const targetRgb: Rgb = artworkColor.rgb ?? DEFAULT_RGB;
 
   const glowRef = useRef<HTMLDivElement | null>(null);
-  const stateRef = useRef({ isPlaying, liveRms, liveBass, targetRgb });
-  stateRef.current = { isPlaying, liveRms, liveBass, targetRgb };
+  const stateRef = useRef({ isPlaying, isClient, liveRms, liveBass, targetRgb });
+  stateRef.current = { isPlaying, isClient, liveRms, liveBass, targetRgb };
 
   useEffect(() => {
     const el = glowRef.current;
@@ -82,9 +94,10 @@ export const AmbientBottomGlow: React.FC = () => {
       curRgb[1] += (s.targetRgb[1] - curRgb[1]) * colorStep;
       curRgb[2] += (s.targetRgb[2] - curRgb[2]) * colorStep;
 
+      const live = getAlignedAudioLevels(now);
+      const activePlaying = s.isPlaying || (s.isClient && live !== null && live.rms > 0.015);
       let targetLevel = 0;
-      if (s.isPlaying) {
-        const live = getAlignedAudioLevels(now);
+      if (activePlaying) {
         const rms = live?.rms ?? s.liveRms;
         const bass =
           live && live.spectrum.length >= 5

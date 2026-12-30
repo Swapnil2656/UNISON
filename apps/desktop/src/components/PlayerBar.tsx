@@ -24,14 +24,15 @@ const sliderFill = (pct: number, color = "#ffffff") =>
 /** Full-height background visualizer inside the bottom player bar (hidden when paused). */
 const PlayerVisualizer: React.FC<{
   playing: boolean;
+  isClient: boolean;
   liveLevels: { left: number; right: number; rms: number } | null;
   artworkRgb: Rgb | null;
   artworkAccent: Rgb | null;
-}> = ({ playing, liveLevels, artworkRgb, artworkAccent }) => {
+}> = ({ playing, isClient, liveLevels, artworkRgb, artworkAccent }) => {
   const ref = useRef<HTMLCanvasElement | null>(null);
   const beatOriginRef = useRef<number>(typeof performance !== "undefined" ? performance.now() : 0);
-  const st = useRef({ playing, liveLevels, artworkRgb, artworkAccent });
-  st.current = { playing, liveLevels, artworkRgb, artworkAccent };
+  const st = useRef({ playing, isClient, liveLevels, artworkRgb, artworkAccent });
+  st.current = { playing, isClient, liveLevels, artworkRgb, artworkAccent };
 
   useEffect(() => {
     const canvas = ref.current;
@@ -85,18 +86,20 @@ const PlayerVisualizer: React.FC<{
       const release = 1 - Math.exp(-dt * 6.8);
 
       const live = getAlignedAudioLevels(now);
+      const isActive = s.playing || (s.isClient && live !== null && live.rms > 0.015);
+      canvas.style.opacity = isActive ? "1" : "0";
       let kick = 0;
-      if (s.playing && live !== null) {
+      if (isActive && live !== null) {
         avgRms += (live.rms - avgRms) * (1 - Math.exp(-dt * 2.5));
         if (live.rms > 0.1 && live.rms > avgRms * 1.18) {
           kick = Math.min(1, (live.rms - avgRms) * 3.5);
         }
-      } else if (s.playing && s.liveLevels !== null) {
+      } else if (isActive && s.liveLevels !== null) {
         avgRms += (s.liveLevels.rms - avgRms) * (1 - Math.exp(-dt * 2.5));
         if (s.liveLevels.rms > 0.1 && s.liveLevels.rms > avgRms * 1.18) {
           kick = Math.min(1, (s.liveLevels.rms - avgRms) * 3.5);
         }
-      } else if (s.playing) {
+      } else if (isActive) {
         kick = beatEnvelope(now, DEFAULT_BPM, beatOriginRef.current);
       }
 
@@ -104,7 +107,7 @@ const PlayerVisualizer: React.FC<{
         const pos = i / (BARS - 1);
         let target = 0;
 
-        if (s.playing) {
+        if (isActive) {
           if (live !== null && live.spectrum.length > 0) {
             // True 60 fps post-EQ 32-band FFT interpolated across all 54 bars,
             // latency-aligned to when sound actually leaves the speakers.
@@ -160,10 +163,8 @@ const PlayerVisualizer: React.FC<{
     <canvas
       ref={ref}
       aria-hidden="true"
-      className={`pointer-events-none absolute right-0 top-0 bottom-0 z-0 h-full transition-opacity duration-200 ${
-        playing ? "opacity-100" : "opacity-0"
-      }`}
-      style={{ width: "100vw" }}
+      className="pointer-events-none absolute right-0 top-0 bottom-0 z-0 h-full transition-opacity duration-200"
+      style={{ width: "100vw", opacity: playing ? 1 : 0 }}
     />
   );
 };
@@ -233,26 +234,40 @@ export const PlayerBar: React.FC<{ leftOffset?: number }> = ({ leftOffset = 0 })
   }, [systemVolume]);
 
   const usingTransport = hasTransport;
-  const usingRemoteNp = !usingTransport && Boolean(client) && Boolean(hostNowPlaying?.title);
-  const usingYt = !usingTransport && !usingRemoteNp && ytPlayer.active;
-  const usingMusicApp = !usingTransport && !usingRemoteNp && !usingYt && activeApp !== null;
+  const isClientSession = Boolean(client);
+  const usingRemoteNp = !usingTransport && isClientSession;
+  const usingHostFallbackNp =
+    !usingTransport &&
+    !isClientSession &&
+    Boolean(host) &&
+    !ytPlayer.active &&
+    !activeApp?.playing &&
+    Boolean(hostNowPlaying?.title) &&
+    Boolean(hostNowPlaying?.playing);
+  const usingNp = usingRemoteNp || usingHostFallbackNp;
+  const usingYt = !usingTransport && !usingNp && ytPlayer.active;
+  const usingMusicApp = !usingTransport && !usingNp && !usingYt && activeApp !== null;
   const isPlaying = usingTransport
     ? Boolean(host?.transport?.playing)
     : usingRemoteNp
-      ? Boolean(hostNowPlaying?.playing)
-      : usingYt
-        ? ytPlayer.playing
-        : Boolean(activeApp?.playing);
+      ? hostNowPlaying?.title
+        ? Boolean(hostNowPlaying.playing)
+        : false
+      : usingHostFallbackNp
+        ? Boolean(hostNowPlaying?.playing)
+        : usingYt
+          ? ytPlayer.playing
+          : Boolean(activeApp?.playing);
   const sourcePosMs = usingTransport
     ? hostTelemetry?.position_ms ?? host?.transport?.position_ms ?? 0
-    : usingRemoteNp
+    : usingNp
       ? hostNowPlaying?.position_ms ?? 0
       : usingYt
         ? ytPlayer.positionMs
         : activeApp?.position_ms ?? 0;
   const durationMs = usingTransport
     ? hostTelemetry?.duration_ms ?? host?.transport?.duration_ms ?? 0
-    : usingRemoteNp
+    : usingNp
       ? hostNowPlaying?.duration_ms ?? 0
       : usingYt
         ? ytPlayer.durationMs
@@ -281,8 +296,8 @@ export const PlayerBar: React.FC<{ leftOffset?: number }> = ({ leftOffset = 0 })
 
   const title = usingTransport
     ? host?.transport?.file_name ?? currentQueueItem?.title ?? "Playing"
-    : usingRemoteNp
-      ? hostNowPlaying?.title || "Playing"
+    : usingNp
+      ? hostNowPlaying?.title || "Live Audio"
       : usingYt
         ? ytPlayer.title || currentQueueItem?.title || "YouTube Music"
         : activeApp?.title
@@ -299,10 +314,10 @@ export const PlayerBar: React.FC<{ leftOffset?: number }> = ({ leftOffset = 0 })
     ? isPlaying
       ? "Live Broadcast"
       : "Paused"
-    : usingRemoteNp
+    : usingNp
       ? [
-          hostNowPlaying?.artist,
-          hostNowPlaying?.source ? musicSourceLabel(hostNowPlaying.source) : "Host",
+          hostNowPlaying?.artist || (usingRemoteNp ? client?.host_name : null),
+          hostNowPlaying?.source ? musicSourceLabel(hostNowPlaying.source) : "Host Stream",
         ]
           .filter(Boolean)
           .join(" · ")
@@ -316,7 +331,7 @@ export const PlayerBar: React.FC<{ leftOffset?: number }> = ({ leftOffset = 0 })
             ? `Queue · ${musicSourceLabel(currentQueueItem.source)}`
             : "Spotify / Apple Music";
 
-  const artworkUrl = usingRemoteNp
+  const artworkUrl = usingNp
     ? hostNowPlaying?.artwork_url ?? null
     : usingYt
       ? ytPlayer.videoId
@@ -326,11 +341,16 @@ export const PlayerBar: React.FC<{ leftOffset?: number }> = ({ leftOffset = 0 })
         ? activeApp?.artwork_url ?? null
         : null;
   const artworkColor = useArtworkColor(artworkUrl);
-  const isClientSession = Boolean(client);
   const canPlayPause =
-    usingTransport || usingRemoteNp || isClientSession || usingYt || usingMusicApp || Boolean(currentQueueItem);
-  const canSkip = isClientSession || hasQueue || usingMusicApp;
-  const canSeek = durationMs > 0 && (usingTransport || usingRemoteNp || usingYt || usingMusicApp);
+    usingTransport ||
+    usingRemoteNp ||
+    isClientSession ||
+    usingYt ||
+    (!usingHostFallbackNp && (usingMusicApp || Boolean(currentQueueItem)));
+  const canSkip =
+    isClientSession || hasQueue || (!usingHostFallbackNp && usingMusicApp);
+  const canSeek =
+    durationMs > 0 && (usingTransport || usingRemoteNp || usingYt || (!usingHostFallbackNp && usingMusicApp));
 
   const commitSeek = (targetMs: number) => {
     const clamped = Math.max(0, Math.min(durationMs, Math.round(targetMs)));
@@ -387,6 +407,7 @@ export const PlayerBar: React.FC<{ leftOffset?: number }> = ({ leftOffset = 0 })
     >
       <PlayerVisualizer
         playing={isPlaying}
+        isClient={isClientSession}
         liveLevels={liveLevels}
         artworkRgb={artworkColor.rgb}
         artworkAccent={artworkColor.accent}
@@ -426,7 +447,7 @@ export const PlayerBar: React.FC<{ leftOffset?: number }> = ({ leftOffset = 0 })
                 ? remoteControl({ action: "prev" })
                 : hasQueue
                   ? queuePrev()
-                  : activeApp?.title
+                  : !usingHostFallbackNp && activeApp?.title
                     ? controlMusicApp(activeApp.app_name, "prev")
                     : undefined
             }
@@ -445,7 +466,7 @@ export const PlayerBar: React.FC<{ leftOffset?: number }> = ({ leftOffset = 0 })
                   ? remoteControl({ action: "play_pause" })
                   : usingYt
                     ? ytControl.togglePlayPause()
-                    : activeApp?.title
+                    : !usingHostFallbackNp && activeApp?.title
                       ? controlMusicApp(activeApp.app_name, "play_pause")
                       : currentQueueItem
                         ? queueJump(currentQueueItem.id)
@@ -464,7 +485,7 @@ export const PlayerBar: React.FC<{ leftOffset?: number }> = ({ leftOffset = 0 })
                 ? remoteControl({ action: "next" })
                 : hasQueue
                   ? queueNext()
-                  : activeApp?.title
+                  : !usingHostFallbackNp && activeApp?.title
                     ? controlMusicApp(activeApp.app_name, "next")
                     : undefined
             }

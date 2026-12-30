@@ -955,6 +955,13 @@ export const musicSourceLabel = (src: string) => {
   if (src === "spotify") return "Spotify";
   if (src === "apple_music") return "Apple Music";
   if (src === "youtube_music") return "YT Music";
+  if (src === "youtube_embed") return "YouTube Music";
+  if (src === "youtube") return "YouTube";
+  if (src === "soundcloud") return "SoundCloud";
+  if (src === "vlc") return "VLC";
+  if (src === "quicktime") return "QuickTime";
+  if (src === "system_audio") return "System Audio";
+  if (src === "file") return "Local File";
   if (src === "upload") return "Shared";
   if (src === "link") return "Link";
   return src;

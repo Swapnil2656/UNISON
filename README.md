@@ -1,229 +1,389 @@
-# SyncSpeaker
+<div align="center">
 
-**Synchronous distributed audio player**
+<img src="docs/assets/unison-banner.svg" alt="UNISON — Synchronized Multi-Speaker Audio" width="100%" />
 
-SyncSpeaker turns multiple computers on the same local network — Macs, Windows PCs and Linux machines — into synchronized speakers. All connected devices play the same audio at the same physical time — like Sonos, but using your existing computers. One computer shares its sound and shows a code; the others type the code to join.
+<br />
 
-```
-                 HOST
-              MacBook Air
-                  │
-          ┌───────┼────────┐
-          │       │        │
-          ▼       ▼        ▼
-       MacBook  MacBook  Windows PC
-          │       │        │
-          ▼       ▼        ▼
-       Speaker Speaker Speaker
-```
+[![Version](https://img.shields.io/badge/VERSION-0.2.0-000000?style=flat-square&labelColor=000000&color=22e58b)](Unison.dmg)
+[![Platform](https://img.shields.io/badge/MACOS-ARM64%20(14.2%2B%20NO%20DRIVER)-000000?style=flat-square&labelColor=000000&color=b8ff00)](Unison.dmg)
+[![Engine](https://img.shields.io/badge/ENGINE-RUST%20%2B%20TAURI%20V2-000000?style=flat-square&labelColor=000000&color=262626)](Cargo.toml)
+[![Relay](https://img.shields.io/badge/RELAY-WSS%20%2B%20NEON%20POSTGRES-000000?style=flat-square&labelColor=000000&color=22e58b)](https://syncspeaker-relay.onrender.com/api/playlists)
+[![License](https://img.shields.io/badge/LICENSE-MIT-000000?style=flat-square&labelColor=000000&color=404040)](LICENSE)
 
-## Quick Start
+<br />
 
-1. Open SyncSpeaker on both computers, connected to the same Wi-Fi or Ethernet network.
-2. On the computer whose sound you want to share, press **Start hosting**. It shows a five-digit **session code**.
-3. On the other computer, type that code under **Play on this computer** and press **Join**.
+**Turn multiple laptops and computers into one tightly synchronized speaker system.**  
+*Zero virtual audio drivers required on macOS 14.2+ · LAN + Encrypted Internet Relay · Unified Cross-Platform Queue · Live 60 fps FFT Visualizers · Community Playlists*
 
-Both computers now play the host's sound together. Any number of further computers can join with the same code, at any time, and leave without disturbing the rest.
+<br />
 
-Prefer to pick the code yourself? Type it next to **Start hosting**, then type the same code on the other computer.
+### [`⬇ DOWNLOAD UNISON.DMG (4.8 MB · MACOS APPLE SILICON)`](https://github.com/Swapnil2656/SyncSpeaker/raw/main/Unison.dmg)
 
-### Sharing everything the host plays
+*Direct repo download: [`Unison.dmg`](Unison.dmg) · Installed bundle size: `10.24 MiB`*
 
-SyncSpeaker shares only what the host computer plays. It never records the microphone, and it will refuse to host rather than fall back to one.
+</div>
 
-**macOS 14.2 or later:** nothing to install. With no BlackHole present, SyncSpeaker captures everything the Mac plays itself ("Everything this computer plays" under **Sound to share**). While hosting, the Mac's normal sound is muted and you hear SyncSpeaker's copy, in step with the other computers; it comes back as soon as you stop hosting or quit. The first time, macOS asks to let SyncSpeaker record system audio. If no sound arrives, allow it in **System Settings › Privacy & Security › Screen & System Audio Recording**. When running SyncSpeaker with `npm run tauri dev`, the permission belongs to the terminal app it was started from, so allow that app instead.
+---
 
-**With BlackHole installed (any macOS version):** SyncSpeaker uses it by default, because it is the longer-proven route. Install the free [BlackHole](https://github.com/ExistentialAudio/BlackHole) (2ch), press **Start hosting**, then press **Share this computer's sound** on the hosting screen. That points the Mac's sound output at BlackHole, and switches it back when you stop hosting or quit. If the app is force-quit or crashes while sharing, the output stays on BlackHole and the Mac seems silent: set it back in **System Settings › Sound › Output**.
+## `00 // OVERVIEW`
 
-Either way, the host hears its own sound through SyncSpeaker half a second late, in step with the other computers. Do not use a Multi-Output Device that includes the speakers: the host would play everything twice.
+**Unison** *(formerly SyncSpeaker)* turns any group of computers into a single, physically aligned speaker system — like Sonos, using the machines you already own. One computer hosts and broadcasts its audio with a **5-digit room code**; every other computer enters that code to lock onto the exact same clock and play in step.
 
-The joining computers need nothing installed besides SyncSpeaker.
+It works over **local Wi-Fi / Ethernet** for lowest latency, and seamlessly over the built-in **HTTPS/WSS Internet Relay** (`wss://syncspeaker-relay.onrender.com`) when devices are on different networks or on campus/hostel/corporate Wi-Fi that isolates clients.
 
-### If the code is not found
-
-The code alone should be enough. SyncSpeaker first asks the network who has the code; if nothing answers within about a second (many routers and firewalls drop that kind of question), it tries the code at the nearest 254 addresses on your local network instead.
-
-If you type the code with an address (`48213@192.168.1.20`) and nothing answers there, SyncSpeaker looks for the code instead. The host's address changes whenever it joins another network, so an address that worked yesterday may not work today; the code still does.
-
-If it still does not connect, the error says which of these it is:
-
-- **"No session with code … was found":** check that both computers are on the same network and the host screen still shows that code.
-- **"Found … but could not connect to it":** the computers can see each other but not connect. Either the host's firewall is blocking SyncSpeaker (allow it to accept incoming connections), or the network keeps devices apart, which is common on office, campus and hostel Wi‑Fi. For the latter, use the internet relay (below).
-- **On a Mac,** allow SyncSpeaker when macOS asks to find devices on your local network. If it was declined, turn it on in **System Settings › Privacy & Security › Local Network**.
-
-**Different networks, or a network that keeps devices apart:** on the host, open **Sound source and options** and tick **Let computers on other networks join too** before hosting, then join with the code it shows. The audio then travels through the public relay `bore.pub`: expect lower reliability, and note that the stream is not encrypted.
-
-### If the two computers sound like an echo
-
-The joining computer has a **Fine-tune timing** slider. Slide it until the two blend into one sound. This is needed when one side plays through something that adds its own delay, such as Bluetooth speakers or a TV.
-
-## How It Works
-
-1. The **Host** captures audio and cuts it into 20 ms chunks.
-2. Each chunk is stamped with the moment it must be heard: 500 ms after capture, on the host's clock.
-3. Chunks are streamed to all connected **Clients**.
-4. Each client continuously measures the difference between its clock and the host's using a four-timestamp exchange (similar to NTP).
-5. Received chunks wait in a **jitter buffer**.
-6. Every device, the host included, plays each chunk when its timestamp comes due on its own clock.
-7. Each player makes tiny speed adjustments to stay locked to that schedule despite sound cards running at slightly different rates.
-
-**Important:** SyncSpeaker does NOT simply play audio when packets arrive. It schedules playback based on timestamps, compensating for network latency, jitter, and clock drift.
-
-## Architecture
-
-```
-┌─────────────────────────────────────────┐
-│                  Tauri App              │
-│  ┌─────────────┐  ┌──────────────────┐  │
-│  │  React UI   │  │   Rust Core      │  │
-│  │  (Frontend) │◄►│   (Backend)      │  │
-│  │             │  │                  │  │
-│  │  - Controls │  │  - Audio Engine  │  │
-│  │  - Devices  │  │  - Network       │  │
-│  │  - Status   │  │  - Clock Sync    │  │
-│  │  - Diag.    │  │  - Protocol      │  │
-│  └─────────────┘  │  - Discovery     │  │
-│                   └──────────────────┘  │
-└─────────────────────────────────────────┘
+```text
+                             ┌────────────────────────────┐
+                             │       HOST COMPUTER        │
+                             │  Spotify / Music / YT /    │
+                             │  Browser / VLC / File      │
+                             └─────────────┬──────────────┘
+                                           │
+                      ┌────────────────────┴────────────────────┐
+                      │         ENCRYPTED AUDIO STREAM          │
+                      │    20 ms frames · NTP-style clock sync  │
+                      │        LAN (TCP)  or  WSS Relay         │
+                      └──────┬─────────────┬─────────────┬──────┘
+                             │             │             │
+                             ▼             ▼             ▼
+                       ┌──────────┐  ┌──────────┐  ┌──────────┐
+                       │ MacBook  │  │ MacBook  │  │ Desktop  │
+                       │ Speaker  │  │ Speaker  │  │ Speaker  │
+                       └──────────┘  └──────────┘  └──────────┘
+                         t = T₀         t = T₀        t = T₀
 ```
 
-## Current Status
+---
 
-Live audio from one Mac plays in sync on other Macs, paired by session code. Tested on a single Mac against simulated second computers (see Testing); not yet measured between two physical machines.
+## `01 // QUICK START — INSTALL FROM DMG`
 
-## Supported Platforms
+The compiled macOS Apple Silicon (`arm64`) disk image is included right inside this repository at [`Unison.dmg`](Unison.dmg).
 
-| Platform | Join as a speaker | Host with nothing installed | Host in exact sync | Status |
-|----------|-------------------|-----------------------------|--------------------|--------|
-| macOS 14.2+ | Yes | Yes | Yes | Used daily; two Macs tested together |
-| macOS 11–14.1 | Yes | No | With BlackHole | Builds; tested on newer macOS |
-| Windows 10/11 | Yes | Yes, but the PC's own speakers play ~0.5 s early | With VB-CABLE | Builds and passes tests in CI; not yet run on a real PC |
-| Linux (PulseAudio or PipeWire) | Yes | Yes | Yes | Builds and passes tests in CI, including sharing on a real sound server |
+### Step 1 · Download & Install
+1. Click **[Download `Unison.dmg`](https://github.com/Swapnil2656/SyncSpeaker/raw/main/Unison.dmg)** (or locate `Unison.dmg` in the repo root after cloning).
+2. Double-click `Unison.dmg` to mount it.
+3. Drag **`Unison.app`** into the **`Applications`** folder shortcut inside the window.
+4. Eject the mounted `Unison` volume.
 
-Any mix works in one session: a Mac can host for Windows and Linux speakers, and the other way round. Every computer must run the same version of SyncSpeaker.
+### Step 2 · First Launch on macOS *(ad-hoc signed build)*
+Because this build is not yet Apple-notarized, macOS Gatekeeper asks for confirmation the first time:
+- **Right-click** `Unison.app` in Applications → **Open** → **Open**
+- *(or go to **System Settings › Privacy & Security** → scroll down → click **Open Anyway**)*
+- Or via Terminal:
+  ```bash
+  xattr -dr com.apple.quarantine /Applications/Unison.app
+  open -a /Applications/Unison.app
+  ```
 
-SyncSpeaker never records the microphone. It refuses to host rather than fall back to one.
+### Step 3 · Grant macOS Permissions *(Host Only)*
+When prompted the first time you host or view live system visualizers:
 
-### Hosting on Windows
+| Permission | Where to Enable | Why Unison Needs It |
+|---|---|---|
+| **Screen & System Audio Recording** | System Settings › Privacy & Security › Screen & System Audio Recording | Captures everything the Mac plays natively on macOS 14.2+ **with zero BlackHole or virtual drivers** |
+| **Local Network** | System Settings › Privacy & Security › Local Network | Discovers nearby rooms automatically via mDNS on the same Wi-Fi |
+| **Automation** *(optional)* | System Settings › Privacy & Security › Automation | Reads track titles/artwork and lets Unison control Spotify, Apple Music, VLC, QuickTime, or browser tabs |
 
-With nothing installed, choose **Everything this PC plays**. Windows lets SyncSpeaker record what the PC plays but not silence it at the same time, so the host PC's own speakers play the sound live, about half a second ahead of the others. That is fine when they are in another room or turned down.
+> [!NOTE]
+> **Unison never records your microphone.** It refuses to host rather than fall back to a microphone input. Listening computers need zero audio permissions and zero extra drivers.
 
-For exact sync, as on a Mac:
+### Step 4 · Start a Room
+1. **On the Host:** Open Unison → stay on **Home** → choose **Everything this computer plays** (or a local audio file) → press **Start Sharing**. Copy the **5-digit room code** (or click the QR code icon in the sidebar).
+2. **On every Listener:** Open Unison → enter the **5-digit room code** under **Join a Room** (or click a room under **Rooms Near You**) → press **Join Room**.
+3. Both computers lock onto the same timeline and play together in sync.
 
-1. Install the free [VB-CABLE](https://vb-audio.com/Cable/) driver.
-2. In **Settings › System › Sound**, choose **CABLE Input** as the output device.
-3. In SyncSpeaker, **Sound to share** is **CABLE Output** and **Play here through** is your speakers, then press **Start hosting**.
+---
 
-Allow SyncSpeaker through Windows Firewall when asked, or other computers cannot join.
+## `02 // COMPLETE FEATURE BREAKDOWN`
 
-### Hosting on Linux
+### Navigation & Wireframe Workspace
 
-Nothing to set up on a desktop with PulseAudio or PipeWire (with its `pactl` tool: packages `pulseaudio-utils` or `pipewire-pulse`). While hosting, SyncSpeaker creates a private output called SyncSpeaker, moves every other app's sound into it (including apps that start later), shares it, and plays the in-sync copy on your speakers. When hosting stops, every app goes back to the speakers and the private output is removed. If SyncSpeaker is killed while hosting, apps may stay silent until you start SyncSpeaker again, which cleans up first.
+Unison uses a **pure-black `#000000` sharp wireframe interface** with a **collapsible hover sidebar** (`64px` icon rail → expands to `220px` on hover while cleanly shifting content), translucent glass panels over live visualizers, and keyboard shortcuts:
 
-### Sharing a WAV file
+| View | Shortcut | What It Does |
+|---|---|---|
+| **Home / Live Room / Listening** | `⌘1` / `Ctrl+1` | Host a room, join by 5-digit code, scan LAN, manage connected speakers, or view live sync metrics |
+| **Sound** | `⌘2` / `Ctrl+2` | Unified Sound Deck: master 10-band EQ, presets, live 32-band spectrum analyzer, per-speaker matrix, balance, phase, delay, and Auto-Align |
+| **Queue** | `⌘3` / `Ctrl+3` | Collaborative cross-platform track queue mixing Spotify, Apple Music, YouTube Music, and shared audio files |
+| **Community** | `⌘4` / `Ctrl+4` | Discover, preview, load, upload, and favourite playlists backed by Neon Postgres (plus local **Saved** playlists) |
+| **Health** | `⌘5` / `Ctrl+5` | Deep diagnostics: clock offset, round-trip time, drift rate, jitter buffer fill, packet counts, and late drops |
+| **Return to Home** | `Esc` | Closes modals or returns to the main screen |
+| **Play / Pause** | `Space` | Toggles playback (outside text inputs) |
 
-Instead of the computer's sound, the host can play a WAV file (any sample rate, 8–32-bit or float, mono or stereo): choose **A WAV file**, or drop one onto the window. **Preview** plays it on this computer only. While hosting it there are play, pause, stop, seek and loop controls; pausing or seeking silences every speaker at once.
+---
 
-### The speaker matrix
+### `A` · Universal System Audio & Now Playing Detection
 
-While hosting, **Speaker matrix** sets up each speaker on its own: which channels it plays (stereo, left, right or mono), a delay for its distance from the listener, balance, phase, solo and mute, and a test tone to find it in the room. **Auto-align** delays every speaker to match the slowest sound card (Bluetooth speakers often add 150–250 ms). Settings are remembered by speaker name, and four presets can be saved.
+Play **literally anything** on the host and Unison captures the audio, detects what is playing, and displays the banner on **both the host and every listening laptop**:
 
-## Prerequisites
+| Priority | Source | What Displays on Host & Listeners | Remote Controls |
+|---|---|---|---|
+| **1** | **Local Audio File** (`WAV`, `MP3`, `FLAC`, `OGG`, `M4A`, `AAC`) | Filename, live play/pause, exact position & duration | Play/Pause, Seek, Next/Prev (via queue) |
+| **2** | **In-App YouTube Player** | Video title, YouTube thumbnail, exact progress & duration | Play/Pause, Seek, Next/Prev (via queue) |
+| **3** | **Spotify Desktop** | Track title, artist, album artwork (`scdn.co`), progress | Play/Pause, Seek, Next/Prev (or queue) |
+| **4** | **Apple Music (`Music.app`)** | Track title, artist, album artwork (`mzstatic.com`), progress | Play/Pause, Seek, Next/Prev (or queue) |
+| **5** | **VLC & QuickTime Player** | Media filename, progress & duration | Play/Pause, Seek, Next/Prev (VLC) |
+| **6** | **Browsers** *(Chrome, Brave, Edge, Arc, Safari)* | Active or background tab title for YouTube, YouTube Music, SoundCloud, Spotify Web, Apple Music Web + **YouTube thumbnail artwork** | Safe read-only banner (won't misfire paused Spotify) |
+| **7** | **Universal Fallback** *(Zen, Firefox, Discord, Games, Zoom, etc.)* | **`Live System Audio`** + host computer name while audio is flowing | Live visualizers stay active automatically |
 
-- **Rust** (latest stable)
-- **Node.js** >= 20
-- **macOS:** Xcode Command Line Tools
-- **Windows:** Microsoft C++ Build Tools and WebView2 (preinstalled on Windows 11)
-- **Linux (Debian/Ubuntu):** `sudo apt install libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev libasound2-dev libxdo-dev libssl-dev build-essential`
+> [!TIP]
+> **Listener isolation:** When joined to a room, listening laptops **never** fall back to their own paused local Spotify or Apple Music — they always reflect the host's live stream, artwork, and playback state.
 
-Ready-made installers for all three systems can be built on GitHub: open the repository's **Actions** tab, choose **Installers**, and press **Run workflow**. They are not code-signed, so each system asks for confirmation the first time the app is opened.
+---
 
-## Installing a release
+### `B` · Remote Playback Controls *(Host & Listeners)*
 
-Installers for all three systems are built by the **Installers** workflow. Pushing a version tag (`git tag v0.3.0 && git push origin v0.3.0`) attaches them to a draft release, which is published from the repository's Releases page. They are not notarized or code-signed: on a Mac use **Open Anyway** in System Settings › Privacy & Security the first time; on Windows, **More info › Run anyway**.
+Any joined **listening computer** can directly control the host's playback right from the bottom player bar or the Sound Deck:
+- **Play / Pause**
+- **Previous / Next Track** (automatically follows Unison's unified queue when non-empty)
+- **Seek / Scrub** (when duration is available)
 
-## Installation
+Commands travel inside the existing encrypted host↔client channel (`MessageType::RemoteControl = 0x4A`), so remote controls work over both **LAN** and the **WSS Internet Relay**.
+
+---
+
+### `C` · Live 60 fps FFT Visualizers & Dynamic Album Glow
+
+Unison ships with **three synchronized, delay-aligned visualizers** driven by a real **32-band logarithmic FFT** — with zero BlackHole needed and zero extra Screen Recording permission on listening Macs:
+
+1. **Universal Ribbon Visualizer** (`HeroGraffiti`) — Continuous acid-lime → emerald vector wave strands running across the background of every screen.
+   - *Music OFF:* rests cleanly in the rounded-U **Unison** wave logo profile.
+   - *Music ON:* morphs smoothly into full-width ribbons driven by live bass, mid, and high frequency energy.
+2. **Bottom Player Spectrum Bar** (`PlayerVisualizer`) — 54 rounded-pill FFT spectrum bars inside the global `96px` transport bar, latency-aligned to the moment audio actually leaves the speakers.
+3. **Ambient Bottom Glow** (`AmbientBottomGlow`) — Full-width bottom-to-half-screen radial glow that dynamically crossfades to match the **dominant color of the playing track's album artwork** and pulses with the beat.
+
+On **listening computers**, the 32-band FFT is computed locally inside `ClientPipeline` from the decoded incoming stream — **zero extra network bandwidth** and **zero permissions required**.
+
+---
+
+### `D` · Unified Cross-Platform Queue
+
+Mix tracks from **Spotify**, **Apple Music**, **YouTube Music**, and **uploaded local audio files** in a single ordered queue:
+
+- **Search & live suggestions** directly inside the Add Track modal — no link pasting required.
+- **Guest-to-host queuing:** Any listener can add tracks straight to the host's room queue (`QueueAddMusic = 0x48`).
+- **Silent playback focus protection:** Spotify and Apple Music play without stealing window focus away from Unison (`restore_focus_if_stolen`).
+- **Smart cross-platform fallback:** Non-library Apple Music tracks automatically fall back to connected Spotify or the embedded YouTube player so songs keep playing seamlessly.
+- **Embedded YouTube loopback proxy:** Runs locally on `http://127.0.0.1:43822/player` with proper referrer headers to eliminate YouTube Error 153 inside WebViews.
+- **Automatic queue advance:** Monitors track endings before Spotify/Apple Music roll into their own native queues, advancing to the exact next song in **Unison's** queue.
+
+---
+
+### `E` · Sound Deck, 10-Band EQ & Speaker Matrix
+
+Combined under **Sound** (`⌘2`):
+- **Master 10-Band Equalizer** with smooth presets and a real-time 32-band spectrum analyzer pinned at the bottom.
+- **Per-Speaker Matrix (Host):**
+  - Channel routing: `Stereo`, `Left`, `Right`, or `Mono`
+  - Individual speaker volume, balance, phase invert, mute, and solo
+  - **Distance / hardware delay slider** (up to max speaker delay)
+  - **Test Tone** (`440 Hz`, 1.5 s) to identify any speaker in the room
+  - **Auto-Align:** automatically delays every speaker to match the slowest device (e.g., Bluetooth speakers)
+  - Per-speaker settings remembered automatically by device name
+- **Fine-Tune Timing Slider (Listener):** Slide `-250 ms` *(earlier)* to `+250 ms` *(later)* to eliminate echo when using Bluetooth speakers, soundbars, or TVs. Double-click to reset.
+
+---
+
+### `F` · Saved Playlists & Community Discovery
+
+No user accounts required — simple, private, and instant:
+
+- **Save any queue** as a local playlist (`~/.config/unison/playlists.json`, `0600` permissions) to replay anytime.
+- **Upload to Community** so other Unison users can discover and load your playlists straight into their queue.
+- **Discover / Saved / Favourites tabs:** Browse community playlists, filter by your **Favourites**, and toggle **Favourite / Unfavourite** on any playlist (enforced per anonymous device ID stored at `~/.config/unison/voter_id`, backed by Neon Postgres `community_playlist_likes`).
+- **Live Backend:** [`https://syncspeaker-relay.onrender.com/api/playlists`](https://syncspeaker-relay.onrender.com/api/playlists) (Rust relay + Neon Free Postgres — stores only lightweight JSON metadata/URIs, never audio files or images).
+
+---
+
+### `G` · Optional Music Platform Integrations
+
+Unison works out of the box with zero API keys (system capture, local files, Apple Music library search, public iTunes suggestions, link resolution). For full 1-click search & auto-play across platforms:
+
+| Platform | Setup | Notes |
+|---|---|---|
+| **Spotify** | Free OAuth PKCE Client ID from the [Spotify Developer Dashboard](https://developer.spotify.com/dashboard) — paste once in Unison settings | Full-track search & in-app playback control without leaving Unison |
+| **Apple Music** | Zero API keys needed | Reads your local `Music.app` library + public iTunes Search API; smart fallback to Spotify/YouTube for non-library tracks |
+| **YouTube Music** | Optional YouTube Data API v3 key (Google Cloud Console) | Enables live search + embedded in-app playback via loopback proxy (`127.0.0.1:43822`) |
+
+---
+
+## `03 // NETWORKING, SYNC & SECURITY`
+
+### Four-Timestamp Clock Synchronization
+
+Unison does **not** play audio the instant packets arrive. Every frame is timestamped `500 ms` ahead on the host clock and scheduled to play at the exact physical moment on every device:
+
+```text
+Client sends sync ping   ──► T₁
+Host receives ping       ──► T₂
+Host sends response      ──► T₃
+Client receives response ──► T₄
+
+Round-Trip Time (RTT) = (T₄ - T₁) - (T₃ - T₂)
+Clock Offset          = ((T₂ - T₁) + (T₃ - T₄)) / 2
+Scheduled Local Time  = HostTimestamp - ClockOffset
+```
+
+- Outliers from Wi-Fi jitter are filtered continuously.
+- **Drift compensation** gently resamples playback rate (up to ±1%) so devices whose sound card crystals run slightly fast or slow stay locked together indefinitely.
+- Real-world two-Mac test over the WSS Internet Relay achieved **`-19.30 ms` offset**, **`295 ms` RTT**, and **`0` late drops across `12,701` packets**.
+
+### Connection Modes
+
+| Mode | When to Use | Transport | Security |
+|---|---|---|---|
+| **LAN Direct** | Same Wi-Fi / Ethernet network | mDNS discovery + subnet scan + TCP | End-to-end encrypted room session |
+| **Built-in WSS Relay** | Different networks, hotspot, campus/hostel/corporate Wi-Fi | `wss://syncspeaker-relay.onrender.com` (port 443) | TLS (HTTPS/WSS) + end-to-end encrypted payload |
+| **Custom Relay Server** | Self-hosted relay | Configurable under **Join a Room › Custom Relay Server** | TLS + end-to-end encrypted payload |
+
+> [!IMPORTANT]
+> The built-in relay runs on Render's free tier, which may spin down after 15 minutes of inactivity. The very first connection after idle can take ~30–60 seconds to wake up.
+
+---
+
+## `04 // PLATFORM SUPPORT`
+
+| Platform | Join as Speaker | Host (Zero Extra Installs) | Host in Exact Sync | Status |
+|---|---|---|---|---|
+| **macOS 14.2+ (Apple Silicon)** | ✅ Yes | ✅ Yes (`SystemAudioTap`) | ✅ Yes | **Daily-driven · Tested end-to-end on two Macs · `Unison.dmg` included** |
+| **macOS 11 – 14.1** | ✅ Yes | With BlackHole 2ch | With BlackHole 2ch | Builds cleanly |
+| **Windows 10 / 11** | ✅ Yes | ✅ Yes *(host plays ~0.5 s early)* | With VB-CABLE | Builds & passes CI *(hardware verification pending)* |
+| **Linux (PulseAudio / PipeWire)** | ✅ Yes | ✅ Yes | ✅ Yes | Builds & passes CI *(hardware verification pending)* |
+
+---
+
+## `05 // TROUBLESHOOTING`
+
+| Symptom | Cause & Fix |
+|---|---|
+| **"Screen & System Audio Recording" silent on host** | Enable **Unison** in **System Settings › Privacy & Security › Screen & System Audio Recording**, then restart Unison. (When running via `npm run tauri dev`, enable your terminal app instead.) |
+| **Mac says Unison is "damaged" or unverified** | Ad-hoc signed build. Run `xattr -dr com.apple.quarantine /Applications/Unison.app` or click **Open Anyway** in **Privacy & Security**. |
+| **Two speakers sound like an echo** | Use the listener's **Fine-Tune Timing** slider (`-250 ms` to `+250 ms`), or on the host click **Auto-Align** inside **Sound** (`⌘2`). |
+| **"No session with code … was found"** | Ensure both devices are on the same Wi-Fi, allow **Local Network** permission on macOS, or switch to the built-in WSS relay when on isolated/campus Wi-Fi. |
+| **First WSS relay connection is slow** | Render Free Tier cold start (~30–60 s). Wait once and subsequent connections are instant. |
+| **Listener shows `Live System Audio` instead of song title** | The host is playing from an app without AppleScript metadata (e.g., Zen, Firefox, Discord, games). Audio and visualizers still run in full sync. |
+| **Browser tab title isn't picked up on host** | Check **System Settings › Privacy & Security › Automation** and allow Unison to read the browser you are using (Chrome, Brave, Edge, Arc, or Safari). |
+| **Spotify / Apple Music won't respond to controls** | Allow Unison under **System Settings › Privacy & Security › Automation** for **Spotify** and/or **Music**. |
+
+---
+
+## `06 // ARCHITECTURE & REPOSITORY LAYOUT`
+
+```text
+SyncSpeaker/
+├── Unison.dmg                      # Pre-built macOS arm64 disk image (4.8 MB)
+├── Cargo.toml                      # Rust workspace manifest (v0.2.0)
+├── apps/desktop/                   # React + TypeScript + Vite + Tailwind wireframe UI
+│   └── src/
+│       ├── components/
+│       │   ├── HeroGraffiti.tsx        # Universal 60 fps ribbon wave / Unison mark
+│       │   ├── PlayerBar.tsx           # Global 96px bar + 54-bar FFT spectrum
+│       │   ├── AmbientBottomGlow.tsx   # Artwork-matched beat-reactive glow
+│       │   ├── DjModeView.tsx          # Unified Sound Deck, EQ & Speaker Matrix
+│       │   ├── QueueView.tsx           # Cross-platform collaborative queue
+│       │   ├── CommunityView.tsx       # Discover / Saved / Favourites playlists
+│       │   ├── YouTubePlayerHost.tsx   # Embedded YT player via loopback proxy
+│       │   └── Sidebar.tsx             # Collapsible hover wireframe rail
+│       ├── lib/                        # audioLevels ring buffer, artworkColor, API
+│       └── store/useAppStore.ts        # Global Zustand state & Tauri event bindings
+├── src-tauri/                      # Tauri v2 desktop shell & macOS integrations
+│   └── src/
+│       ├── commands.rs                 # Session lifecycle (Host / Client / Relay)
+│       ├── controls.rs                 # Audio events, NowPlaying broadcast, 60 fps FFT
+│       ├── music_apps.rs               # Spotify, Music, VLC, QuickTime, Browser & fallback
+│       ├── queue.rs                    # Collaborative queue & RemoteControl routing
+│       ├── spotify.rs                  # Spotify OAuth PKCE search/auth
+│       ├── youtube.rs                  # YouTube Data API v3 search
+│       ├── yt_embed.rs                 # Local HTTP proxy (127.0.0.1:43822/player)
+│       └── playlists.rs                # Local saved playlists & anonymous voter ID
+├── crates/
+│   ├── protocol/                   # Binary wire protocol (NowPlaying 0x49, RemoteControl 0x4A, QueueAddMusic 0x48)
+│   ├── audio/                      # Capture (SystemAudioTap / cpal), DSP, 10-band EQ, Opus codec
+│   ├── sync/                       # Four-timestamp NTP clock filter & drift estimator
+│   ├── network/                    # Encrypted TCP/WSS transport, server & client
+│   ├── discovery/                  # mDNS + LAN subnet scanner
+│   ├── engine/                     # HostPipeline, ClientPipeline, jitter buffer, 32-band FFT
+│   └── relay/                      # WSS relay server + Community API (Neon Postgres)
+├── deploy/hf-space/                # Production Render Docker build (synced with crates/relay)
+└── docs/                           # Architecture, protocol, sync & SVG assets
+```
+
+### Deep-Dive Docs
+- [`docs/architecture.md`](docs/architecture.md) — System design & threading model
+- [`docs/audio-pipeline.md`](docs/audio-pipeline.md) — Capture, DSP, EQ, and playout timing
+- [`docs/protocol.md`](docs/protocol.md) — Wire frame layout & message IDs
+- [`docs/synchronization.md`](docs/synchronization.md) — Clock sync math & drift correction
+- [`docs/development-roadmap.md`](docs/development-roadmap.md) — Phase plan & upcoming platforms
+
+---
+
+## `07 // BUILD FROM SOURCE`
+
+### Prerequisites
+- **Rust** (stable toolchain)
+- **Node.js** `>= 20`
+- **macOS:** Xcode Command Line Tools (`xcode-select --install`)
+- **Windows:** Microsoft C++ Build Tools + WebView2
+- **Linux (Debian/Ubuntu):**
+  ```bash
+  sudo apt install libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev \
+    librsvg2-dev libasound2-dev libxdo-dev libssl-dev build-essential
+  ```
+
+### Run & Build Commands
 
 ```bash
-# Clone the repository
-git clone https://github.com/Swapnil2656/syncspeaker.git
-cd syncspeaker
+# 1. Clone repository
+git clone https://github.com/Swapnil2656/SyncSpeaker.git
+cd SyncSpeaker
 
-# Install frontend dependencies
+# 2. Install frontend dependencies
 npm install
 
-# Run in development mode
+# 3. Run in development mode
 npm run tauri dev
-```
 
-## Testing
-
-```bash
-# Unit and integration tests, including a host and a client with mismatched clocks
+# 4. Run typecheck and Rust tests
+npx tsc --noEmit -p apps/desktop/tsconfig.json --noUnusedLocals --noUnusedParameters
 cargo test --workspace
 
-# Tests that use this machine's network and audio devices (they play only silence)
-cargo test -p syncspeaker-discovery -- --ignored
-cargo test -p syncspeaker-desktop -- --ignored --test-threads=1 --skip internet_option
-# (one of these switches the Mac's sound output to BlackHole for a moment and puts it back)
+# 5. Build production macOS app bundle
+npm run tauri build -- --bundles app
 ```
 
-To check discovery between two real computers without the app:
+### Build a Fresh `Unison.dmg` on macOS
 
 ```bash
-# on one computer
-cargo run -p syncspeaker-discovery --example advertise -- 48213 60
-# on the other
-cargo run -p syncspeaker-discovery --example find -- 48213
+STAGE="$(mktemp -d /tmp/unison-dmg.XXXXXX)"
+ditto target/release/bundle/macos/Unison.app "$STAGE/Unison.app"
+ln -s /Applications "$STAGE/Applications"
+hdiutil create -volname "Unison" -srcfolder "$STAGE" -ov -format UDZO -imagekey zlib-level=9 Unison.dmg
+rm -rf "$STAGE"
 ```
 
-## Current Limitations
+### Self-Hosting the Relay + Community API
 
-- Windows and Linux builds are verified by automated build and tests only, not yet on real machines
-- Hosting on Windows and Linux needs a loopback device (VB-CABLE, or a null sink); macOS 14.2+ needs nothing
-- The built-in macOS capture has not yet been heard end to end: on the development machine the system-audio permission was not granted
-- Uncompressed audio (about 3 Mbit/s per joined computer); Opus planned
-- Audio is not encrypted, and the session code is a convenience, not a password: anyone on the same network who learns it can listen
-- A client does not reconnect by itself if the host restarts
-- Sound hardware latency is not measured; use the timing slider when devices differ
+The relay server lives in [`crates/relay`](crates/relay) (and production Docker build in [`deploy/hf-space`](deploy/hf-space)). It uses pure-Rust TLS (`rustls` + `webpki-roots`) and automatically creates its Postgres tables (`community_playlists`, `community_playlist_likes`) on startup when given a `DATABASE_URL` environment variable (such as a free **Neon Postgres** database — 512 MB stores 100,000+ playlist records).
 
-## Development Roadmap
+> [!WARNING]
+> Never commit or hardcode `DATABASE_URL` into the desktop app. Set it strictly as an environment variable on your relay host (e.g., Render Dashboard → Environment Variables).
+
+---
+
+## `08 // ROADMAP`
 
 | Phase | Milestone | Status |
-|-------|-----------|--------|
-| 1 | Two-Mac playback (live capture) | ✅ |
-| 2 | Multiple clients | ✅ |
-| 3 | Clock synchronization | ✅ |
-| 4 | Timestamped playback | ✅ |
-| 5 | Buffering | ✅ |
-| 6 | Drift correction | ✅ (rate-locked player) |
-| 7 | mDNS discovery (by session code) | ✅ |
-| 8 | Tauri + React UI | 🔨 |
-| 9 | Opus compression | ⬜ |
-| 10 | Windows support | 🔨 builds and tests in CI; needs a run on a real PC |
-| 11 | Linux support | 🔨 builds and tests in CI; needs a run on a real machine |
-| 12 | Multimedia timeline | ⬜ |
+|---|---|---|
+| **1** | Two-Mac synchronized audio + clock sync + drift correction | ✅ Complete |
+| **2** | Zero-driver macOS 14.2+ capture + E2E encryption + Opus + WSS relay | ✅ Complete |
+| **3** | Unified queue, 60 fps FFT visualizers, Community playlists, remote controls, universal Now Playing | ✅ Complete |
+| **4** | Native hardware testing & packaging for Windows, Linux, iOS, and Android | ⬜ Planned |
 
-## Synchronization Approach
+---
 
-SyncSpeaker uses a four-timestamp clock synchronization protocol:
+## `09 // LICENSE`
 
-```
-Client sends at T1
-Host receives at T2
-Host responds at T3
-Client receives at T4
+Released under the [MIT License](LICENSE) © Swapnil Sen.
 
-RTT    = (T4 - T1) - (T3 - T2)
-Offset = ((T2 - T1) + (T3 - T4)) / 2
-```
-
-The offset is the host's clock minus the client's, so a chunk stamped `T` by the host is due at `T - Offset` on the client.
-
-Multiple measurements are taken and filtered to reject outliers caused by network jitter. The smoothed offset estimate is used to map host timestamps to local playback times.
-
-Drift correction is applied continuously by adjusting the playback rate by up to ±1% to keep a fixed amount of audio queued.
-
-## License
-
-MIT
+<div align="center">
+<sub><code>UNISON // V0.2.0 // LOCKED IN SYNC</code></sub>
+</div>

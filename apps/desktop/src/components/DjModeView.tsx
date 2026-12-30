@@ -356,29 +356,46 @@ export const DjModeView: React.FC<{ embedded?: boolean; hideSpectrum?: boolean }
   const host = status?.host;
   const client = status?.client;
   const hasTransport = Boolean(host?.transport);
-  const usingRemoteNp = !hasTransport && Boolean(client) && Boolean(hostNowPlaying?.title);
-  const usingYt = !hasTransport && !usingRemoteNp && ytPlayer.active;
+  const isClientSession = Boolean(client);
+  const usingRemoteNp = !hasTransport && isClientSession;
   const currentQueue = queue.items.find((i) => i.id === queue.current_id) ?? null;
   const activeApp = pickActiveMusicApp(musicApps, currentQueue?.source);
+  const usingHostFallbackNp =
+    !hasTransport &&
+    !isClientSession &&
+    Boolean(host) &&
+    !ytPlayer.active &&
+    !activeApp?.playing &&
+    Boolean(hostNowPlaying?.title) &&
+    Boolean(hostNowPlaying?.playing);
+  const usingNp = usingRemoteNp || usingHostFallbackNp;
+  const usingYt = !hasTransport && !usingNp && ytPlayer.active;
   const isPlaying = hasTransport
     ? Boolean(host?.transport?.playing)
     : usingRemoteNp
-      ? Boolean(hostNowPlaying?.playing)
-      : usingYt
-        ? ytPlayer.playing
-        : Boolean(activeApp?.playing);
+      ? hostNowPlaying?.title
+        ? Boolean(hostNowPlaying.playing)
+        : false
+      : usingHostFallbackNp
+        ? Boolean(hostNowPlaying?.playing)
+        : usingYt
+          ? ytPlayer.playing
+          : Boolean(activeApp?.playing);
 
   const trackTitle = hasTransport
     ? host?.transport?.file_name ?? currentQueue?.title ?? "Live Mix"
-    : usingRemoteNp
-      ? hostNowPlaying?.title || "Playing"
+    : usingNp
+      ? hostNowPlaying?.title || "Live Audio"
       : usingYt
         ? ytPlayer.title || currentQueue?.title || "YouTube Music"
         : activeApp?.title ?? currentQueue?.title ?? "No Track";
   const trackSub = hasTransport
     ? "LIVE BROADCAST"
-    : usingRemoteNp
-      ? [hostNowPlaying?.artist, hostNowPlaying?.source?.toUpperCase() || "HOST"]
+    : usingNp
+      ? [
+          hostNowPlaying?.artist || (usingRemoteNp ? client?.host_name : null),
+          hostNowPlaying?.source?.replace(/_/g, " ").toUpperCase() || "HOST STREAM",
+        ]
           .filter(Boolean)
           .join(" // ")
       : usingYt
@@ -388,7 +405,7 @@ export const DjModeView: React.FC<{ embedded?: boolean; hideSpectrum?: boolean }
               .filter(Boolean)
               .join(" // ")
           : "PRESS PLAY IN SPOTIFY OR MUSIC";
-  const artworkUrl = usingRemoteNp
+  const artworkUrl = usingNp
     ? hostNowPlaying?.artwork_url ?? null
     : usingYt
       ? ytPlayer.videoId
@@ -400,14 +417,14 @@ export const DjModeView: React.FC<{ embedded?: boolean; hideSpectrum?: boolean }
 
   const posMs = hasTransport
     ? hostTelemetry?.position_ms ?? host?.transport?.position_ms ?? 0
-    : usingRemoteNp
+    : usingNp
       ? hostNowPlaying?.position_ms ?? 0
       : usingYt
         ? ytPlayer.positionMs
         : activeApp?.position_ms ?? 0;
   const durMs = hasTransport
     ? hostTelemetry?.duration_ms ?? host?.transport?.duration_ms ?? 0
-    : usingRemoteNp
+    : usingNp
       ? hostNowPlaying?.duration_ms ?? 0
       : usingYt
         ? ytPlayer.durationMs
@@ -447,10 +464,15 @@ export const DjModeView: React.FC<{ embedded?: boolean; hideSpectrum?: boolean }
   }, [systemVolume]);
 
   const progressPct = durMs > 0 ? Math.max(0, Math.min(100, (elapsedMs / durMs) * 100)) : 0;
-  const isClientSession = Boolean(client);
-  const canPlay = hasTransport || usingRemoteNp || isClientSession || usingYt || Boolean(activeApp) || Boolean(currentQueue);
-  const canSkip = isClientSession || Boolean(activeApp) || usingYt || queue.items.length > 0;
-  const canSeek = durMs > 0 && (hasTransport || usingRemoteNp || usingYt || Boolean(activeApp));
+  const canPlay =
+    hasTransport ||
+    usingRemoteNp ||
+    isClientSession ||
+    usingYt ||
+    (!usingHostFallbackNp && (Boolean(activeApp) || Boolean(currentQueue)));
+  const canSkip = isClientSession || queue.items.length > 0 || (!usingHostFallbackNp && (Boolean(activeApp) || usingYt));
+  const canSeek =
+    durMs > 0 && (hasTransport || usingRemoteNp || usingYt || (!usingHostFallbackNp && Boolean(activeApp)));
 
   const seekTo = (e: React.PointerEvent<HTMLDivElement>) => {
     if (!canSeek) return;
@@ -536,7 +558,7 @@ export const DjModeView: React.FC<{ embedded?: boolean; hideSpectrum?: boolean }
                   ? remoteControl({ action: "prev" })
                   : queue.items.length > 0
                     ? queuePrev()
-                    : activeApp && controlMusicApp(activeApp.app_name, "prev")
+                    : !usingHostFallbackNp && activeApp && controlMusicApp(activeApp.app_name, "prev")
               }
               disabled={!canSkip}
               className="h-10 bg-black hover:bg-[#141414] flex items-center justify-center text-white disabled:opacity-35"
@@ -552,7 +574,7 @@ export const DjModeView: React.FC<{ embedded?: boolean; hideSpectrum?: boolean }
                     ? remoteControl({ action: "play_pause" })
                     : usingYt
                       ? ytControl.togglePlayPause()
-                      : activeApp?.title
+                      : !usingHostFallbackNp && activeApp?.title
                         ? controlMusicApp(activeApp.app_name, "play_pause")
                         : currentQueue
                           ? queueJump(currentQueue.id)
@@ -571,7 +593,7 @@ export const DjModeView: React.FC<{ embedded?: boolean; hideSpectrum?: boolean }
                   ? remoteControl({ action: "next" })
                   : queue.items.length > 0
                     ? queueNext()
-                    : activeApp && controlMusicApp(activeApp.app_name, "next")
+                    : !usingHostFallbackNp && activeApp && controlMusicApp(activeApp.app_name, "next")
               }
               disabled={!canSkip}
               className="h-10 bg-black hover:bg-[#141414] flex items-center justify-center text-white disabled:opacity-35"

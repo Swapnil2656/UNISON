@@ -1,0 +1,76 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 320" width="1200" height="320" role="img" aria-label="UNISON — Synchronized Multi-Speaker Audio">
+  <defs>
+    <linearGradient id="waveLime" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#b8ff00" stop-opacity="0.22"/>
+      <stop offset="45%" stop-color="#b8ff00" stop-opacity="0.55"/>
+      <stop offset="78%" stop-color="#b8ff00" stop-opacity="0.98"/>
+      <stop offset="100%" stop-color="#b8ff00" stop-opacity="0.65"/>
+    </linearGradient>
+    <linearGradient id="waveGreen" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#22e58b" stop-opacity="0.16"/>
+      <stop offset="45%" stop-color="#22e58b" stop-opacity="0.46"/>
+      <stop offset="78%" stop-color="#22e58b" stop-opacity="0.9"/>
+      <stop offset="100%" stop-color="#10b981" stop-opacity="0.55"/>
+    </linearGradient>
+    <linearGradient id="waveDeep" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#10b981" stop-opacity="0.12"/>
+      <stop offset="50%" stop-color="#10b981" stop-opacity="0.34"/>
+      <stop offset="78%" stop-color="#10b981" stop-opacity="0.7"/>
+      <stop offset="100%" stop-color="#059669" stop-opacity="0.4"/>
+    </linearGradient>
+    <radialGradient id="ambientGlow" cx="72%" cy="100%" r="55%">
+      <stop offset="0%" stop-color="#22e58b" stop-opacity="0.22"/>
+      <stop offset="55%" stop-color="#22e58b" stop-opacity="0.06"/>
+      <stop offset="100%" stop-color="#000000" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+
+  <!-- Pure Black Canvas -->
+  <rect width="1200" height="320" fill="#000000"/>
+  <rect width="1200" height="320" fill="url(#ambientGlow)"/>
+
+  <!-- Sharp Wireframe Structural Grid -->
+  <g stroke="#1c1c1c" stroke-width="1">
+    <line x1="240" y1="0" x2="240" y2="320"/>
+    <line x1="480" y1="0" x2="480" y2="320"/>
+    <line x1="720" y1="0" x2="720" y2="320"/>
+    <line x1="960" y1="0" x2="960" y2="320"/>
+    <line x1="0" y1="48" x2="1200" y2="48"/>
+    <line x1="0" y1="272" x2="1200" y2="272"/>
+  </g>
+
+  <!-- Continuous Parallel Unison Wave Ribbon -->
+  <g fill="none" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M 0 182 C 360 182, 580 182, 690 176 C 755 172, 792 86, 842 86 C 885 86, 898 206, 945 206 C 992 206, 1005 86, 1048 86 C 1098 86, 1126 172, 1200 178"
+          stroke="url(#waveLime)" stroke-width="3.6"/>
+    <path d="M 0 190 C 360 190, 580 190, 690 185 C 756 181, 796 106, 844 106 C 883 106, 900 218, 945 218 C 990 218, 1007 106, 1046 106 C 1094 106, 1128 181, 1200 186"
+          stroke="url(#waveGreen)" stroke-width="3.0"/>
+    <path d="M 0 198 C 360 198, 580 198, 690 194 C 758 190, 800 126, 846 126 C 881 126, 902 228, 945 228 C 988 228, 1009 126, 1044 126 C 1090 126, 1130 190, 1200 194"
+          stroke="url(#waveGreen)" stroke-width="2.4"/>
+    <path d="M 0 206 C 360 206, 580 206, 690 203 C 760 200, 804 146, 848 146 C 880 146, 904 238, 945 238 C 986 238, 1010 146, 1042 146 C 1086 146, 1132 199, 1200 202"
+          stroke="url(#waveDeep)" stroke-width="2.0"/>
+    <path d="M 0 214 C 360 214, 580 214, 690 212 C 762 210, 808 166, 850 166 C 878 166, 906 246, 945 246 C 984 246, 1012 166, 1040 166 C 1082 166, 1134 208, 1200 210"
+          stroke="url(#waveDeep)" stroke-width="1.6"/>
+  </g>
+
+  <!-- Outer Sharp Frame -->
+  <rect x="0.5" y="0.5" width="1199" height="319" fill="none" stroke="#262626" stroke-width="1"/>
+
+  <!-- Top Telemetry Bar -->
+  <circle cx="34" cy="24" r="4" fill="#22e58b"/>
+  <text x="48" y="28" fill="#22e58b" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" font-weight="700" letter-spacing="2">LOCKED IN SYNC</text>
+  <text x="1170" y="28" text-anchor="end" fill="#666666" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" letter-spacing="2">V0.2.0  //  RUST + TAURI V2  //  MACOS ARM64</text>
+
+  <!-- Main Wordmark -->
+  <text x="40" y="138" fill="#ffffff" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="68" font-weight="800" letter-spacing="-2">UNISON</text>
+  <text x="42" y="168" fill="#888888" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13" letter-spacing="3">SYNCHRONIZED MULTI-SPEAKER AUDIO</text>
+
+  <!-- Bottom Feature Strip -->
+  <g font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" letter-spacing="1.6">
+    <text x="40" y="300" fill="#b3b3b3">01 // ZERO-INSTALL SYSTEM CAPTURE</text>
+    <text x="310" y="300" fill="#b3b3b3">02 // SUB-MS CLOCK SYNC</text>
+    <text x="530" y="300" fill="#b3b3b3">03 // WSS RELAY + E2E</text>
+    <text x="740" y="300" fill="#b3b3b3">04 // UNIFIED QUEUE</text>
+    <text x="960" y="300" fill="#22e58b">05 // COMMUNITY PLAYLISTS</text>
+  </g>
+</svg>

@@ -31,16 +31,18 @@ export const HeroGraffiti: React.FC<Props> = ({ playing }) => {
         }
       : null;
 
-  const appPlaying =
-    musicApps.some((a) => a.playing) ||
-    (ytPlayer.active && ytPlayer.playing) ||
-    Boolean(status?.client && hostNowPlaying?.playing);
+  const isClient = Boolean(status?.client);
+  const appPlaying = isClient
+    ? Boolean(hostNowPlaying?.playing)
+    : musicApps.some((a) => a.playing) ||
+      (ytPlayer.active && ytPlayer.playing) ||
+      Boolean(status?.host && hostNowPlaying?.playing);
   const isPlaying = Boolean(
     playing ?? (appPlaying || status?.host?.transport?.playing || (liveLevels && liveLevels.rms > 0.03)),
   );
 
-  const stateRef = useRef({ isPlaying, liveLevels });
-  stateRef.current = { isPlaying, liveLevels };
+  const stateRef = useRef({ isPlaying, isClient, liveLevels });
+  stateRef.current = { isPlaying, isClient, liveLevels };
 
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -109,16 +111,17 @@ export const HeroGraffiti: React.FC<Props> = ({ playing }) => {
       const h = canvas.clientHeight;
       ctx.clearRect(0, 0, w, h);
 
-      const targetMorph = s.isPlaying ? 1 : 0;
+      const live = getAlignedAudioLevels(now);
+      const activePlaying = s.isPlaying || (s.isClient && live !== null && live.rms > 0.015);
+      const targetMorph = activePlaying ? 1 : 0;
       morph += (targetMorph - morph) * (1 - Math.exp(-dt * 4.5));
 
-      const live = getAlignedAudioLevels(now);
       const hasRealFft = Boolean(live && live.spectrum.length === 32);
 
       const specAttack = 1 - Math.exp(-dt * 24);
       const specRelease = 1 - Math.exp(-dt * 7.5);
       for (let b = 0; b < 32; b++) {
-        const target = s.isPlaying && hasRealFft ? Math.max(0, Math.min(1, live!.spectrum[b])) : 0;
+        const target = activePlaying && hasRealFft ? Math.max(0, Math.min(1, live!.spectrum[b])) : 0;
         smoothSpec[b] += (target - smoothSpec[b]) * (target > smoothSpec[b] ? specAttack : specRelease);
       }
       const avgRange = (from: number, to: number) => {
@@ -131,7 +134,7 @@ export const HeroGraffiti: React.FC<Props> = ({ playing }) => {
       smoothHigh = hasRealFft ? avgRange(20, 32) : 0;
 
       let targetAmp = 0;
-      if (s.isPlaying) {
+      if (activePlaying) {
         const rms = live?.rms ?? (s.liveLevels ? s.liveLevels.rms : null);
         if (hasRealFft) {
           targetAmp = Math.max(0.16, Math.min(1, smoothBass * 0.55 + smoothMid * 0.3 + smoothHigh * 0.15 + (rms ?? 0) * 0.35));
@@ -142,7 +145,7 @@ export const HeroGraffiti: React.FC<Props> = ({ playing }) => {
         }
       }
       amp += (targetAmp - amp) * (1 - Math.exp(-dt * (targetAmp > amp ? 18 : 6)));
-      t += dt * (s.isPlaying ? 1.85 + amp * 1.45 + smoothBass * 0.9 : 0.25);
+      t += dt * (activePlaying ? 1.85 + amp * 1.45 + smoothBass * 0.9 : 0.25);
 
       const STRANDS = 6;
       const STEPS = 180;
