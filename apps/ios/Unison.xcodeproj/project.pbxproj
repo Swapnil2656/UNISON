@@ -1,0 +1,489 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {
+	};
+	objectVersion = 56;
+	objects = {
+
+/* Begin PBXBuildFile section */
+		2E16780DCA5DE5256688106F /* YouTubeEmbedView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 774FFE9FE4FBEB22D2C05E1D /* YouTubeEmbedView.swift */; };
+		A3307CA0113C8D41588D8C88 /* AudioSessionManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = F91A30C77468F0E33B1C6F10 /* AudioSessionManager.swift */; };
+		1401B7AA07613854121B5029 /* DiscoveryManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = 69AF9E473844AA8E66383EA3 /* DiscoveryManager.swift */; };
+		1014A815F90905C3C59F4FA1 /* KeychainStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = A13129B5820EBB4FEB3AB979 /* KeychainStore.swift */; };
+		694E1FF935C935B426C9AAE9 /* ReplayKitAudioReceiver.swift in Sources */ = {isa = PBXBuildFile; fileRef = CDA532787973B567EB8C45C2 /* ReplayKitAudioReceiver.swift */; };
+		FDE08F1CA3461A93AD7E5761 /* UnisonCoreBridge.swift in Sources */ = {isa = PBXBuildFile; fileRef = BECABFB67665D2B8283C7410 /* UnisonCoreBridge.swift */; };
+		50DF15B577901561785153D0 /* Models.swift in Sources */ = {isa = PBXBuildFile; fileRef = 098A3281E8E23B5458613462 /* Models.swift */; };
+		9069EB5B2A605E1BDB41C5B9 /* AppState.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0CE98721CF9B8C55B3BFE548 /* AppState.swift */; };
+		471C19CB176BCB9DB513437D /* UnisonTheme.swift in Sources */ = {isa = PBXBuildFile; fileRef = 77E9970F3889AE6DBDDB7A45 /* UnisonTheme.swift */; };
+		A49657AE0C0696AB6D284F93 /* UnisonApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = 575058120001D7A95F191391 /* UnisonApp.swift */; };
+		36FBDEF0ABE70F1FAB97425A /* BroadcastPickerButton.swift in Sources */ = {isa = PBXBuildFile; fileRef = E039B5819E3B727903F73F8D /* BroadcastPickerButton.swift */; };
+		B09EADD245E2C58BAF107BE6 /* CommunityView.swift in Sources */ = {isa = PBXBuildFile; fileRef = EC29A2739A24A892B86EBA04 /* CommunityView.swift */; };
+		D4A4469F354713D5AD330799 /* HealthView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8CB6624BEDB42C542F73FC1E /* HealthView.swift */; };
+		AFF6B4CA723F377C848006AE /* HomeView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6D0B64A4363822A3DC947DC3 /* HomeView.swift */; };
+		A4DFDF2ACE1CDCBAE1FA0A42 /* PlayerBarView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 902552DA662C0277ECAC9A8F /* PlayerBarView.swift */; };
+		C6B75D416BE2B2A77E5467E2 /* QRScannerView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6675C6297562BA6D1AE25615 /* QRScannerView.swift */; };
+		C6508464B395EF8F69B9E638 /* QueueView.swift in Sources */ = {isa = PBXBuildFile; fileRef = D1FBC2C809024FCF13803A42 /* QueueView.swift */; };
+		44B0B10B34E964FDC7003FDB /* RootView.swift in Sources */ = {isa = PBXBuildFile; fileRef = D3AE9F4469677E63D2F3DFFD /* RootView.swift */; };
+		D5AA45BCDEAC325125E3EF48 /* SoundView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8AE1A3BBF5967A573A000C44 /* SoundView.swift */; };
+		F6E696D5D2B2F3E06EFEF421 /* AmbientGlowView.swift in Sources */ = {isa = PBXBuildFile; fileRef = F0C0588FE802D418B5A22D2C /* AmbientGlowView.swift */; };
+		A405B9830774A2DEBB892473 /* ArtworkColorExtractor.swift in Sources */ = {isa = PBXBuildFile; fileRef = CDF0AD49D24D6F92A38D3D37 /* ArtworkColorExtractor.swift */; };
+		FD9A1858A0BAF115E3B7E242 /* RibbonWaveView.swift in Sources */ = {isa = PBXBuildFile; fileRef = E6B55EE8148DD2643493A41C /* RibbonWaveView.swift */; };
+		D521D073B42393C6C2FF75A0 /* SpectrumBarView.swift in Sources */ = {isa = PBXBuildFile; fileRef = D3E82792E8168D96720CEE5A /* SpectrumBarView.swift */; };
+		04A7814E4EEC70DE7D6C41B1 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 8D562B3E40B6C9EC53F38F07 /* Assets.xcassets */; };
+		E6024EEEB119DFCB7980BB83 /* UnisonCore.xcframework in Frameworks */ = {isa = PBXBuildFile; fileRef = 51813B0613517668058E0F57 /* UnisonCore.xcframework */; };
+		20110378544C2E538C3B216E /* SampleHandler.swift in Sources */ = {isa = PBXBuildFile; fileRef = CAEE5DE519F532A8B8E8BD3E /* SampleHandler.swift */; };
+		85A080250F4719F4308832D2 /* UnisonBroadcast.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = 3EF066F5FD738C72F3BD1587 /* UnisonBroadcast.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
+/* End PBXBuildFile section */
+
+/* Begin PBXContainerItemProxy section */
+		EF82BD6B31377F6DB2712566 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = 46F86FAA6BBF9AC94A7E4595 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = FE48E3E23EE565A4BC799F1B;
+			remoteInfo = UnisonBroadcast;
+		};
+/* End PBXContainerItemProxy section */
+
+/* Begin PBXCopyFilesBuildPhase section */
+		279950FD6EDEFCAAD4044E27 /* Embed Foundation Extensions */ = {
+			isa = PBXCopyFilesBuildPhase;
+			buildActionMask = 2147483647;
+			dstPath = "";
+			dstSubfolderSpec = 13;
+			files = (
+				85A080250F4719F4308832D2 /* UnisonBroadcast.appex in Embed Foundation Extensions */,
+			);
+			name = "Embed Foundation Extensions";
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXCopyFilesBuildPhase section */
+
+/* Begin PBXFileReference section */
+		774FFE9FE4FBEB22D2C05E1D /* YouTubeEmbedView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YouTubeEmbedView.swift"; path = "Unison/Views/YouTubeEmbedView.swift"; sourceTree = "<group>"; };
+		F91A30C77468F0E33B1C6F10 /* AudioSessionManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "AudioSessionManager.swift"; path = "Unison/Bridge/AudioSessionManager.swift"; sourceTree = "<group>"; };
+		69AF9E473844AA8E66383EA3 /* DiscoveryManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "DiscoveryManager.swift"; path = "Unison/Bridge/DiscoveryManager.swift"; sourceTree = "<group>"; };
+		A13129B5820EBB4FEB3AB979 /* KeychainStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "KeychainStore.swift"; path = "Unison/Bridge/KeychainStore.swift"; sourceTree = "<group>"; };
+		CDA532787973B567EB8C45C2 /* ReplayKitAudioReceiver.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "ReplayKitAudioReceiver.swift"; path = "Unison/Bridge/ReplayKitAudioReceiver.swift"; sourceTree = "<group>"; };
+		BECABFB67665D2B8283C7410 /* UnisonCoreBridge.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "UnisonCoreBridge.swift"; path = "Unison/Bridge/UnisonCoreBridge.swift"; sourceTree = "<group>"; };
+		098A3281E8E23B5458613462 /* Models.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "Models.swift"; path = "Unison/Models/Models.swift"; sourceTree = "<group>"; };
+		0CE98721CF9B8C55B3BFE548 /* AppState.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "AppState.swift"; path = "Unison/State/AppState.swift"; sourceTree = "<group>"; };
+		77E9970F3889AE6DBDDB7A45 /* UnisonTheme.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "UnisonTheme.swift"; path = "Unison/Theme/UnisonTheme.swift"; sourceTree = "<group>"; };
+		575058120001D7A95F191391 /* UnisonApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "UnisonApp.swift"; path = "Unison/UnisonApp.swift"; sourceTree = "<group>"; };
+		E039B5819E3B727903F73F8D /* BroadcastPickerButton.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "BroadcastPickerButton.swift"; path = "Unison/Views/BroadcastPickerButton.swift"; sourceTree = "<group>"; };
+		EC29A2739A24A892B86EBA04 /* CommunityView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "CommunityView.swift"; path = "Unison/Views/CommunityView.swift"; sourceTree = "<group>"; };
+		8CB6624BEDB42C542F73FC1E /* HealthView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "HealthView.swift"; path = "Unison/Views/HealthView.swift"; sourceTree = "<group>"; };
+		6D0B64A4363822A3DC947DC3 /* HomeView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "HomeView.swift"; path = "Unison/Views/HomeView.swift"; sourceTree = "<group>"; };
+		902552DA662C0277ECAC9A8F /* PlayerBarView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "PlayerBarView.swift"; path = "Unison/Views/PlayerBarView.swift"; sourceTree = "<group>"; };
+		6675C6297562BA6D1AE25615 /* QRScannerView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "QRScannerView.swift"; path = "Unison/Views/QRScannerView.swift"; sourceTree = "<group>"; };
+		D1FBC2C809024FCF13803A42 /* QueueView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "QueueView.swift"; path = "Unison/Views/QueueView.swift"; sourceTree = "<group>"; };
+		D3AE9F4469677E63D2F3DFFD /* RootView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "RootView.swift"; path = "Unison/Views/RootView.swift"; sourceTree = "<group>"; };
+		8AE1A3BBF5967A573A000C44 /* SoundView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "SoundView.swift"; path = "Unison/Views/SoundView.swift"; sourceTree = "<group>"; };
+		F0C0588FE802D418B5A22D2C /* AmbientGlowView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "AmbientGlowView.swift"; path = "Unison/Views/Visualizers/AmbientGlowView.swift"; sourceTree = "<group>"; };
+		CDF0AD49D24D6F92A38D3D37 /* ArtworkColorExtractor.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "ArtworkColorExtractor.swift"; path = "Unison/Views/Visualizers/ArtworkColorExtractor.swift"; sourceTree = "<group>"; };
+		E6B55EE8148DD2643493A41C /* RibbonWaveView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "RibbonWaveView.swift"; path = "Unison/Views/Visualizers/RibbonWaveView.swift"; sourceTree = "<group>"; };
+		D3E82792E8168D96720CEE5A /* SpectrumBarView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "SpectrumBarView.swift"; path = "Unison/Views/Visualizers/SpectrumBarView.swift"; sourceTree = "<group>"; };
+		8D562B3E40B6C9EC53F38F07 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; name = Assets.xcassets; path = Unison/Assets.xcassets; sourceTree = "<group>"; };
+		1D38637870287646A60BB987 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; name = Info.plist; path = Unison/Info.plist; sourceTree = "<group>"; };
+		51813B0613517668058E0F57 /* UnisonCore.xcframework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.xcframework; name = UnisonCore.xcframework; path = Frameworks/UnisonCore.xcframework; sourceTree = "<group>"; };
+		A058428A9B17D4A01661B4FF /* Unison.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = Unison.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		CAEE5DE519F532A8B8E8BD3E /* SampleHandler.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = SampleHandler.swift; path = UnisonBroadcast/SampleHandler.swift; sourceTree = "<group>"; };
+		482153D38BAE386B61478ADD /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; name = Info.plist; path = UnisonBroadcast/Info.plist; sourceTree = "<group>"; };
+		3EF066F5FD738C72F3BD1587 /* UnisonBroadcast.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; includeInIndex = 0; path = UnisonBroadcast.appex; sourceTree = BUILT_PRODUCTS_DIR; };
+/* End PBXFileReference section */
+
+/* Begin PBXFrameworksBuildPhase section */
+		60BC4B03B59AB7E62EDD5A66 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				E6024EEEB119DFCB7980BB83 /* UnisonCore.xcframework in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		D80917D3FBD588E344A79234 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXFrameworksBuildPhase section */
+
+/* Begin PBXGroup section */
+		FD7AA2C1F6DFF699C6961449 = {
+			isa = PBXGroup;
+			children = (
+				9C74B24BED2695A3683490B1 /* Unison */,
+				100A1E25BA79697B8D12A888 /* UnisonBroadcast */,
+				88A7A108EE4011F2E6C271CA /* Frameworks */,
+				A0AC6ACF00CC442ACE83AD83 /* Products */,
+			);
+			sourceTree = "<group>";
+		};
+		9C74B24BED2695A3683490B1 /* Unison */ = {
+			isa = PBXGroup;
+			children = (
+				774FFE9FE4FBEB22D2C05E1D /* YouTubeEmbedView.swift */,
+				F91A30C77468F0E33B1C6F10 /* AudioSessionManager.swift */,
+				69AF9E473844AA8E66383EA3 /* DiscoveryManager.swift */,
+				A13129B5820EBB4FEB3AB979 /* KeychainStore.swift */,
+				CDA532787973B567EB8C45C2 /* ReplayKitAudioReceiver.swift */,
+				BECABFB67665D2B8283C7410 /* UnisonCoreBridge.swift */,
+				098A3281E8E23B5458613462 /* Models.swift */,
+				0CE98721CF9B8C55B3BFE548 /* AppState.swift */,
+				77E9970F3889AE6DBDDB7A45 /* UnisonTheme.swift */,
+				575058120001D7A95F191391 /* UnisonApp.swift */,
+				E039B5819E3B727903F73F8D /* BroadcastPickerButton.swift */,
+				EC29A2739A24A892B86EBA04 /* CommunityView.swift */,
+				8CB6624BEDB42C542F73FC1E /* HealthView.swift */,
+				6D0B64A4363822A3DC947DC3 /* HomeView.swift */,
+				902552DA662C0277ECAC9A8F /* PlayerBarView.swift */,
+				6675C6297562BA6D1AE25615 /* QRScannerView.swift */,
+				D1FBC2C809024FCF13803A42 /* QueueView.swift */,
+				D3AE9F4469677E63D2F3DFFD /* RootView.swift */,
+				8AE1A3BBF5967A573A000C44 /* SoundView.swift */,
+				F0C0588FE802D418B5A22D2C /* AmbientGlowView.swift */,
+				CDF0AD49D24D6F92A38D3D37 /* ArtworkColorExtractor.swift */,
+				E6B55EE8148DD2643493A41C /* RibbonWaveView.swift */,
+				D3E82792E8168D96720CEE5A /* SpectrumBarView.swift */,
+				8D562B3E40B6C9EC53F38F07 /* Assets.xcassets */,
+				1D38637870287646A60BB987 /* Info.plist */,
+			);
+			name = Unison;
+			sourceTree = "<group>";
+		};
+		100A1E25BA79697B8D12A888 /* UnisonBroadcast */ = {
+			isa = PBXGroup;
+			children = (
+				CAEE5DE519F532A8B8E8BD3E /* SampleHandler.swift */,
+				482153D38BAE386B61478ADD /* Info.plist */,
+			);
+			name = UnisonBroadcast;
+			sourceTree = "<group>";
+		};
+		88A7A108EE4011F2E6C271CA /* Frameworks */ = {
+			isa = PBXGroup;
+			children = (
+				51813B0613517668058E0F57 /* UnisonCore.xcframework */,
+			);
+			name = Frameworks;
+			sourceTree = "<group>";
+		};
+		A0AC6ACF00CC442ACE83AD83 /* Products */ = {
+			isa = PBXGroup;
+			children = (
+				A058428A9B17D4A01661B4FF /* Unison.app */,
+				3EF066F5FD738C72F3BD1587 /* UnisonBroadcast.appex */,
+			);
+			name = Products;
+			sourceTree = "<group>";
+		};
+/* End PBXGroup section */
+
+/* Begin PBXNativeTarget section */
+		42AEFBAE01D2DFD981F7DA7D /* Unison */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 02FCC2BDE0CCA88BCBAA3FB5;
+			buildPhases = (
+				EF35A822F3247466E95060C8 /* Sources */,
+				60BC4B03B59AB7E62EDD5A66 /* Frameworks */,
+				DCF6836DBC2DAB2F0AB5E4FD /* Resources */,
+				279950FD6EDEFCAAD4044E27 /* Embed Foundation Extensions */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+				E28A4AC83138316E3AD188AD /* PBXTargetDependency */,
+			);
+			name = Unison;
+			productName = Unison;
+			productReference = A058428A9B17D4A01661B4FF /* Unison.app */;
+			productType = "com.apple.product-type.application";
+		};
+		FE48E3E23EE565A4BC799F1B /* UnisonBroadcast */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = ACC4F4DD55DF0A5F8FBE16AA;
+			buildPhases = (
+				6A61542A4C4901042780ACAB /* Sources */,
+				D80917D3FBD588E344A79234 /* Frameworks */,
+				F0390B5F8316E6B845BE5E57 /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = UnisonBroadcast;
+			productName = UnisonBroadcast;
+			productReference = 3EF066F5FD738C72F3BD1587 /* UnisonBroadcast.appex */;
+			productType = "com.apple.product-type.app-extension";
+		};
+/* End PBXNativeTarget section */
+
+/* Begin PBXProject section */
+		46F86FAA6BBF9AC94A7E4595 /* Project object */ = {
+			isa = PBXProject;
+			attributes = {
+				BuildIndependentTargetsInParallel = 1;
+				LastUpgradeCheck = 1600;
+			};
+			buildConfigurationList = 4623F89214148A3820E2F59A;
+			compatibilityVersion = "Xcode 14.0";
+			developmentRegion = en;
+			hasScannedForEncodings = 0;
+			knownRegions = (
+				en,
+				Base,
+			);
+			mainGroup = FD7AA2C1F6DFF699C6961449;
+			productRefGroup = A0AC6ACF00CC442ACE83AD83 /* Products */;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (
+				42AEFBAE01D2DFD981F7DA7D /* Unison */,
+				FE48E3E23EE565A4BC799F1B /* UnisonBroadcast */,
+			);
+		};
+/* End PBXProject section */
+
+/* Begin PBXResourcesBuildPhase section */
+		DCF6836DBC2DAB2F0AB5E4FD /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				04A7814E4EEC70DE7D6C41B1 /* Assets.xcassets in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		F0390B5F8316E6B845BE5E57 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXResourcesBuildPhase section */
+
+/* Begin PBXSourcesBuildPhase section */
+		EF35A822F3247466E95060C8 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				2E16780DCA5DE5256688106F /* YouTubeEmbedView.swift in Sources */,
+				A3307CA0113C8D41588D8C88 /* AudioSessionManager.swift in Sources */,
+				1401B7AA07613854121B5029 /* DiscoveryManager.swift in Sources */,
+				1014A815F90905C3C59F4FA1 /* KeychainStore.swift in Sources */,
+				694E1FF935C935B426C9AAE9 /* ReplayKitAudioReceiver.swift in Sources */,
+				FDE08F1CA3461A93AD7E5761 /* UnisonCoreBridge.swift in Sources */,
+				50DF15B577901561785153D0 /* Models.swift in Sources */,
+				9069EB5B2A605E1BDB41C5B9 /* AppState.swift in Sources */,
+				471C19CB176BCB9DB513437D /* UnisonTheme.swift in Sources */,
+				A49657AE0C0696AB6D284F93 /* UnisonApp.swift in Sources */,
+				36FBDEF0ABE70F1FAB97425A /* BroadcastPickerButton.swift in Sources */,
+				B09EADD245E2C58BAF107BE6 /* CommunityView.swift in Sources */,
+				D4A4469F354713D5AD330799 /* HealthView.swift in Sources */,
+				AFF6B4CA723F377C848006AE /* HomeView.swift in Sources */,
+				A4DFDF2ACE1CDCBAE1FA0A42 /* PlayerBarView.swift in Sources */,
+				C6B75D416BE2B2A77E5467E2 /* QRScannerView.swift in Sources */,
+				C6508464B395EF8F69B9E638 /* QueueView.swift in Sources */,
+				44B0B10B34E964FDC7003FDB /* RootView.swift in Sources */,
+				D5AA45BCDEAC325125E3EF48 /* SoundView.swift in Sources */,
+				F6E696D5D2B2F3E06EFEF421 /* AmbientGlowView.swift in Sources */,
+				A405B9830774A2DEBB892473 /* ArtworkColorExtractor.swift in Sources */,
+				FD9A1858A0BAF115E3B7E242 /* RibbonWaveView.swift in Sources */,
+				D521D073B42393C6C2FF75A0 /* SpectrumBarView.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		6A61542A4C4901042780ACAB /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				20110378544C2E538C3B216E /* SampleHandler.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXSourcesBuildPhase section */
+
+/* Begin PBXTargetDependency section */
+		E28A4AC83138316E3AD188AD /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = FE48E3E23EE565A4BC799F1B /* UnisonBroadcast */;
+			targetProxy = EF82BD6B31377F6DB2712566 /* PBXContainerItemProxy */;
+		};
+/* End PBXTargetDependency section */
+
+/* Begin XCBuildConfiguration section */
+		23B079F7FF4635FCE9307A6B /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				"EXCLUDED_ARCHS[sdk=iphonesimulator*]" = x86_64;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				SDKROOT = iphoneos;
+				SWIFT_VERSION = 5.0;
+			};
+			name = Debug;
+		};
+		24D7E980E75A298E54B03BE8 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				"EXCLUDED_ARCHS[sdk=iphonesimulator*]" = x86_64;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				SDKROOT = iphoneos;
+				SWIFT_VERSION = 5.0;
+			};
+			name = Release;
+		};
+		7BE58FF1B0F73F2B42B64206 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				DEVELOPMENT_TEAM = D9T76RA36N;
+				INFOPLIST_FILE = Unison/Info.plist;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				"EXCLUDED_ARCHS[sdk=iphonesimulator*]" = x86_64;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				MARKETING_VERSION = 0.2.0;
+				OTHER_LDFLAGS = (
+					"$(inherited)",
+					"-framework",
+					Security,
+					"-framework",
+					SystemConfiguration,
+					"-framework",
+					CoreFoundation,
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = com.unison.ios;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				SUPPORTS_MACCATALYST = NO;
+				SWIFT_EMIT_LOC_STRINGS = YES;
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Debug;
+		};
+		DE11A57C328388BABE3B8118 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				DEVELOPMENT_TEAM = D9T76RA36N;
+				INFOPLIST_FILE = Unison/Info.plist;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				"EXCLUDED_ARCHS[sdk=iphonesimulator*]" = x86_64;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				MARKETING_VERSION = 0.2.0;
+				OTHER_LDFLAGS = (
+					"$(inherited)",
+					"-framework",
+					Security,
+					"-framework",
+					SystemConfiguration,
+					"-framework",
+					CoreFoundation,
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = com.unison.ios;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				SUPPORTS_MACCATALYST = NO;
+				SWIFT_EMIT_LOC_STRINGS = YES;
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Release;
+		};
+		3EC6E97FCA43AFC25EBB3B32 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				DEVELOPMENT_TEAM = D9T76RA36N;
+				INFOPLIST_FILE = UnisonBroadcast/Info.plist;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				"EXCLUDED_ARCHS[sdk=iphonesimulator*]" = x86_64;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@executable_path/../../Frameworks",
+				);
+				MARKETING_VERSION = 0.2.0;
+				PRODUCT_BUNDLE_IDENTIFIER = com.unison.ios.UnisonBroadcast;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SKIP_INSTALL = YES;
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Debug;
+		};
+		06F56F382D0A2147B12D9CEF /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				DEVELOPMENT_TEAM = D9T76RA36N;
+				INFOPLIST_FILE = UnisonBroadcast/Info.plist;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				"EXCLUDED_ARCHS[sdk=iphonesimulator*]" = x86_64;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@executable_path/../../Frameworks",
+				);
+				MARKETING_VERSION = 0.2.0;
+				PRODUCT_BUNDLE_IDENTIFIER = com.unison.ios.UnisonBroadcast;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SKIP_INSTALL = YES;
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Release;
+		};
+/* End XCBuildConfiguration section */
+
+/* Begin XCConfigurationList section */
+		4623F89214148A3820E2F59A /* Build configuration list for PBXProject "Unison" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				23B079F7FF4635FCE9307A6B /* Debug */,
+				24D7E980E75A298E54B03BE8 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		02FCC2BDE0CCA88BCBAA3FB5 /* Build configuration list for PBXNativeTarget "Unison" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				7BE58FF1B0F73F2B42B64206 /* Debug */,
+				DE11A57C328388BABE3B8118 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		ACC4F4DD55DF0A5F8FBE16AA /* Build configuration list for PBXNativeTarget "UnisonBroadcast" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				3EC6E97FCA43AFC25EBB3B32 /* Debug */,
+				06F56F382D0A2147B12D9CEF /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+/* End XCConfigurationList section */
+	};
+	rootObject = 46F86FAA6BBF9AC94A7E4595 /* Project object */;
+}

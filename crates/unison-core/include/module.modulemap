@@ -1,0 +1,4 @@
+module UnisonCore {
+    header "unison_core.h"
+    export *
+}
